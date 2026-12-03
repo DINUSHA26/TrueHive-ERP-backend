@@ -204,38 +204,6 @@ export class FinanceService {
       }
     }
 
-    // If unifiedBook is empty, populate sample baseline matching PDF Figure 1 & 2
-    if (unifiedBook.length === 0) {
-      const now = Date.now();
-      const sampleRows = [
-        { desc: "POS Sale - INV-305000 (Walk-in Customer)", source: "POS" as const, inAmt: 5000, outAmt: 0, timeOffset: 3600000 * 8 },
-        { desc: "POS Sale - INV-342000 (Walk-in Customer)", source: "POS" as const, inAmt: 5700, outAmt: 0, timeOffset: 3600000 * 7.8 },
-        { desc: "Food - Refreshments & Snacks for meeting", source: "Manual" as const, inAmt: 0, outAmt: 2000, timeOffset: 3600000 * 6.5 },
-        { desc: "POS Sale - INV-700000", source: "POS" as const, inAmt: 10000, outAmt: 0, timeOffset: 3600000 * 6.4 },
-        { desc: "POS Sale - INV-828000", source: "POS" as const, inAmt: 2980, outAmt: 0, timeOffset: 3600000 * 6.1 },
-        { desc: "POS Sale - INV-866000", source: "POS" as const, inAmt: 300, outAmt: 0, timeOffset: 3600000 * 6.0 },
-        { desc: "POS Sale - INV-886000", source: "POS" as const, inAmt: 2950, outAmt: 0, timeOffset: 3600000 * 5.9 },
-        { desc: "Credit Payment - malith", source: "Credit" as const, inAmt: 11000, outAmt: 0, timeOffset: 3600000 * 4 },
-      ];
-
-      for (let i = 0; i < sampleRows.length; i++) {
-        const row = sampleRows[i];
-        unifiedBook.push({
-          id: `sample-${i + 1}`,
-          dateTime: new Date(now - row.timeOffset).toISOString(),
-          timestamp: now - row.timeOffset,
-          description: row.desc,
-          source: row.source,
-          cashIn: row.inAmt,
-          cashOut: row.outAmt,
-          runningBalance: 0,
-          category: row.source === "POS" ? "RETAIL_SALE" : row.outAmt > 0 ? "EXPENSE" : "CREDIT_COLLECTION",
-          paymentMethod: "CASH",
-          canDelete: row.source === "Manual",
-        });
-      }
-    }
-
     // Sort chronologically ascending to calculate deterministic running balance
     unifiedBook.sort((a, b) => a.timestamp - b.timestamp);
 
@@ -253,14 +221,14 @@ export class FinanceService {
     // Sort descending for display (most recent first)
     const cashBookLedger = [...unifiedBook].reverse();
 
-    // 3. Petty Cash Calculations (Imprest Model, Page 9)
+    // 3. Petty Cash Calculations (Imprest Model, strictly scoped to active tenant)
     const primaryFund = pettyFunds[0] || {
       id: "default-fund",
       name: "Head Office Petty Cash",
       floatLimit: 10000,
       voucherLimit: 3000,
-      currentBalance: 6500,
-      custodian: "Dinusha (Finance Custodian)",
+      currentBalance: 0,
+      custodian: "Workspace Admin",
       branch: "Head Office",
       isActive: true,
     };
@@ -268,8 +236,8 @@ export class FinanceService {
     // Calculate total spent in current cycle from paid vouchers
     const paidVouchers = pettyVouchers.filter((v) => v.status === "PAID");
     const totalSpentPetty = paidVouchers.reduce((sum, v) => sum + v.amount, 0);
-    const availablePetty = Math.max(0, primaryFund.floatLimit - totalSpentPetty);
-    const topUpNeeded = totalSpentPetty;
+    const availablePetty = Math.max(0, Number(primaryFund.currentBalance || 0));
+    const topUpNeeded = Math.max(0, (primaryFund.floatLimit || 0) - availablePetty);
 
     // Petty cash category breakdown for chart (Page 9: Figure 3)
     const categoryBreakdown: Record<string, number> = {};
@@ -303,21 +271,21 @@ export class FinanceService {
     const totalOutstandingAr = creditBills.reduce((sum, b) => sum + (b.balance || 0), 0);
     const totalOutstandingAp = supplierBills.reduce((sum, b) => sum + (b.balance || 0), 0);
 
-    // Projected 4 weeks
-    const w1Receipts = 45000 + Math.round(totalOutstandingAr * 0.4);
-    const w1Payments = 35000 + Math.round(totalOutstandingAp * 0.3);
+    // Projected 4 weeks based strictly on active workspace AR/AP balances
+    const w1Receipts = Math.round(totalOutstandingAr * 0.4);
+    const w1Payments = Math.round(totalOutstandingAp * 0.3);
     const w1Closing = openingForecast + w1Receipts - w1Payments;
 
-    const w2Receipts = 30000 + Math.round(totalOutstandingAr * 0.3);
-    const w2Payments = 50000 + Math.round(totalOutstandingAp * 0.4);
+    const w2Receipts = Math.round(totalOutstandingAr * 0.3);
+    const w2Payments = Math.round(totalOutstandingAp * 0.4);
     const w2Closing = w1Closing + w2Receipts - w2Payments;
 
-    const w3Receipts = 60000 + Math.round(totalOutstandingAr * 0.2);
-    const w3Payments = 42000 + Math.round(totalOutstandingAp * 0.2);
+    const w3Receipts = Math.round(totalOutstandingAr * 0.2);
+    const w3Payments = Math.round(totalOutstandingAp * 0.2);
     const w3Closing = w2Closing + w3Receipts - w3Payments;
 
-    const w4Receipts = 40000 + Math.round(totalOutstandingAr * 0.1);
-    const w4Payments = 55000 + Math.round(totalOutstandingAp * 0.1);
+    const w4Receipts = Math.round(totalOutstandingAr * 0.1);
+    const w4Payments = Math.round(totalOutstandingAp * 0.1);
     const w4Closing = w3Closing + w4Receipts - w4Payments;
 
     const forecastData = [

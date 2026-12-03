@@ -49,50 +49,9 @@ export class HrmService {
   constructor(private readonly prisma: PrismaService) {}
 
   // ==========================================
-  // 1. SEED DEFAULT EMPLOYEES (IF EMPTY)
-  // ==========================================
-  async seedInitialEmployeesIfEmpty() {
-    const count = await this.prisma.employee.count();
-    if (count === 0) {
-      await this.prisma.employee.createMany({
-        data: [
-          {
-            empId: "001",
-            name: "Manidu Dinusha",
-            phone: "07957612348",
-            salaryType: "MONTHLY",
-            basicSalary: 12000,
-            mealCost: 0,
-            epfEtf: 0,
-            status: "ACTIVE",
-            department: "Executive Management",
-            designation: "Managing Director",
-            joinedDate: new Date("2026-11-19"),
-          },
-          {
-            empId: "002",
-            name: "kasun",
-            phone: "07845193",
-            salaryType: "MONTHLY",
-            basicSalary: 50000,
-            mealCost: 0,
-            epfEtf: 0,
-            status: "ACTIVE",
-            department: "Operations",
-            designation: "Operations Lead",
-            joinedDate: new Date("2026-11-19"),
-          },
-        ],
-      });
-      this.logger.log("Seeded initial employees (001 - Manidu Dinusha, 002 - kasun)");
-    }
-  }
-
-  // ==========================================
-  // 2. EMPLOYEE MASTER DIRECTORY
+  // 1. EMPLOYEE MASTER DIRECTORY
   // ==========================================
   async getEmployees(search?: string, status?: string) {
-    await this.seedInitialEmployeesIfEmpty();
 
     const where: any = {};
     if (status && status !== "ALL") {
@@ -218,8 +177,6 @@ export class HrmService {
   // 3. DAILY ATTENDANCE & MONTHLY REPORT
   // ==========================================
   async getDailyAttendance(dateString?: string) {
-    await this.seedInitialEmployeesIfEmpty();
-
     const targetDate = dateString || new Date().toISOString().split("T")[0];
     const employees = await this.prisma.employee.findMany({
       where: { status: "ACTIVE" },
@@ -289,8 +246,6 @@ export class HrmService {
   }
 
   async getMonthlyAttendanceReport(month: number, year: number) {
-    await this.seedInitialEmployeesIfEmpty();
-
     const monthStr = String(month).padStart(2, "0");
     const prefix = `${year}-${monthStr}`;
 
@@ -444,8 +399,6 @@ export class HrmService {
   // 5. MONTHLY SALARY SHEET & STATUTORY ENGINE
   // ==========================================
   async getMonthlySalarySheet(month: number, year: number) {
-    await this.seedInitialEmployeesIfEmpty();
-
     const monthStr = String(month).padStart(2, "0");
     const monthKey = `${year}-${monthStr}`;
 
