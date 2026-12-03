@@ -1,6 +1,7 @@
 import { Injectable, OnModuleInit, OnModuleDestroy, Logger } from "@nestjs/common";
 import { PrismaClient } from "@prisma/client";
 import { TenantContext } from "@/common/context/tenant-context";
+import { HotQueryCache } from "@/common/cache/hot-query-cache";
 
 const TENANT_SCOPED_MODELS = new Set<string>([
   "Customer",
@@ -39,6 +40,16 @@ const CHILD_RELATION_TENANT_MAP: Record<string, string> = {
   PettyCashCount: "fund",
 };
 
+const WRITE_ACTIONS = new Set<string>([
+  "create",
+  "createMany",
+  "update",
+  "updateMany",
+  "upsert",
+  "delete",
+  "deleteMany",
+]);
+
 function buildTunedDatabaseUrl(): string | undefined {
   const raw = process.env.DATABASE_URL;
   if (!raw) return undefined;
@@ -63,6 +74,7 @@ function buildTunedDatabaseUrl(): string | undefined {
 @Injectable()
 export class PrismaService extends PrismaClient implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(PrismaService.name);
+  private keepAliveTimer: NodeJS.Timeout | null = null;
 
   constructor() {
     const tunedUrl = buildTunedDatabaseUrl();
@@ -77,9 +89,23 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
   private registerMultiTenantMiddleware() {
     this.$use(async (params, next) => {
       const tenantId = TenantContext.getTenantId();
+      const isWrite = Boolean(params.action && WRITE_ACTIONS.has(params.action));
+
+      const runAndInvalidate = async () => {
+        const res = await next(params);
+        if (isWrite) {
+          const explicitTid =
+            tenantId ||
+            params.args?.data?.tenantId ||
+            params.args?.where?.tenantId ||
+            (params.model === "Tenant" ? params.args?.where?.id : null);
+          HotQueryCache.invalidateTenant(explicitTid);
+        }
+        return res;
+      };
 
       if (!tenantId || !params.model) {
-        return next(params);
+        return runAndInvalidate();
       }
 
       const parentRelation = CHILD_RELATION_TENANT_MAP[params.model];
@@ -97,11 +123,11 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
             ? { AND: [params.args.where, relFilter] }
             : relFilter;
         }
-        return next(params);
+        return runAndInvalidate();
       }
 
       if (!TENANT_SCOPED_MODELS.has(params.model)) {
-        return next(params);
+        return runAndInvalidate();
       }
 
       params.args = params.args || {};
@@ -118,7 +144,7 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
           params.args.where = params.args.where
             ? { AND: [params.args.where, { tenantId }] }
             : { tenantId };
-          return next(params);
+          return runAndInvalidate();
         }
 
         case "findUnique":
@@ -135,7 +161,7 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
           if (!params.args.data.tenantId && !params.args.data.tenant) {
             params.args.data.tenantId = tenantId;
           }
-          return next(params);
+          return runAndInvalidate();
         }
 
         case "createMany": {
@@ -147,7 +173,7 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
           } else if (params.args.data && !params.args.data.tenantId) {
             params.args.data.tenantId = tenantId;
           }
-          return next(params);
+          return runAndInvalidate();
         }
 
         case "update":
@@ -158,11 +184,11 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
               tenantId,
             };
           }
-          return next(params);
+          return runAndInvalidate();
         }
 
         default:
-          return next(params);
+          return runAndInvalidate();
       }
     });
   }
@@ -170,13 +196,31 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
   async onModuleInit() {
     try {
       await this.$connect();
-      this.logger.log("✅ Supabase PostgreSQL Database connected successfully (Multi-Tenant Isolation Active)");
+      // Pre-warm pooled sockets and keep them alive every 45s so Supabase Supavisor
+      // never closes idle TLS connections (eliminating 2-3s cold reconnect spikes).
+      await Promise.all([
+        this.$queryRaw`SELECT 1`,
+        this.$queryRaw`SELECT 1`,
+      ]).catch(() => {});
+
+      this.keepAliveTimer = setInterval(() => {
+        void this.$queryRaw`SELECT 1`.catch(() => {});
+      }, 45_000);
+      if (this.keepAliveTimer.unref) {
+        this.keepAliveTimer.unref();
+      }
+
+      this.logger.log("✅ Supabase PostgreSQL Database connected & warm pool initialized (Multi-Tenant Isolation Active)");
     } catch (err) {
       this.logger.error("❌ Failed to connect to Database", err);
     }
   }
 
   async onModuleDestroy() {
+    if (this.keepAliveTimer) {
+      clearInterval(this.keepAliveTimer);
+      this.keepAliveTimer = null;
+    }
     await this.$disconnect();
     this.logger.log("Database disconnected gracefully");
   }

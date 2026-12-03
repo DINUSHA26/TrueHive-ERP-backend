@@ -10,6 +10,7 @@ import { PrismaService } from "@/infrastructure/database/prisma.service";
 import { RedisService } from "@/infrastructure/redis/redis.service";
 import { RealtimeService } from "@/infrastructure/realtime/realtime.service";
 import { TenantContext } from "@/common/context/tenant-context";
+import { HotQueryCache } from "@/common/cache/hot-query-cache";
 import {
   encryptSecret,
   decryptSecret,
@@ -99,6 +100,13 @@ export class WhatsappService {
     if (!tenantId) {
       throw new BadRequestException("Active tenant workspace is required");
     }
+
+    return HotQueryCache.getOrCompute(tenantId, "whatsapp:config", 25_000, () =>
+      this.computeTenantConfig(tenantId)
+    );
+  }
+
+  private async computeTenantConfig(tenantId: string) {
 
     const [tenant, config] = await Promise.all([
       this.prisma.tenant.findUnique({ where: { id: tenantId } }),

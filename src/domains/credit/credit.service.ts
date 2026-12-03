@@ -1,6 +1,8 @@
 import { Injectable, BadRequestException, NotFoundException, Logger } from "@nestjs/common";
 import { PrismaService } from "@/infrastructure/database/prisma.service";
 import { RealtimeService } from "@/infrastructure/realtime/realtime.service";
+import { TenantContext } from "@/common/context/tenant-context";
+import { HotQueryCache } from "@/common/cache/hot-query-cache";
 
 export interface CreateCustomerCreditBillDto {
   customerId: string;
@@ -71,6 +73,13 @@ export class CreditService {
   // ==========================================
 
   async getCustomerCreditDashboard() {
+    const tenantId = TenantContext.getTenantId();
+    return HotQueryCache.getOrCompute(tenantId, "credit:customer", 15_000, () =>
+      this.computeCustomerCreditDashboard()
+    );
+  }
+
+  private async computeCustomerCreditDashboard() {
     const today = new Date();
     today.setHours(0, 0, 0, 0);
 
@@ -347,6 +356,13 @@ export class CreditService {
   // ==========================================
 
   async getSupplierBillsDashboard() {
+    const tenantId = TenantContext.getTenantId();
+    return HotQueryCache.getOrCompute(tenantId, "credit:supplier", 15_000, () =>
+      this.computeSupplierBillsDashboard()
+    );
+  }
+
+  private async computeSupplierBillsDashboard() {
     const [bills, allUnpaid, allPaid] = await Promise.all([
       this.prisma.supplierBill.findMany({
         include: {

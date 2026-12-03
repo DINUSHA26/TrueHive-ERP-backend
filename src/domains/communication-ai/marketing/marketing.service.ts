@@ -1,5 +1,7 @@
 import { Injectable, Logger } from "@nestjs/common";
 import { PrismaService } from "@/infrastructure/database/prisma.service";
+import { TenantContext } from "@/common/context/tenant-context";
+import { HotQueryCache } from "@/common/cache/hot-query-cache";
 import { WhatsappService } from "../whatsapp/whatsapp.service";
 
 @Injectable()
@@ -12,16 +14,19 @@ export class MarketingService {
   ) {}
 
   async getCampaigns() {
-    const dbCampaigns = await this.prisma.marketingCampaign.findMany({
-      orderBy: { createdAt: "desc" },
-      take: 50,
+    const tenantId = TenantContext.getTenantId();
+    return HotQueryCache.getOrCompute(tenantId, "marketing:campaigns", 20_000, async () => {
+      const dbCampaigns = await this.prisma.marketingCampaign.findMany({
+        orderBy: { createdAt: "desc" },
+        take: 50,
+      });
+
+      if (dbCampaigns.length > 0) {
+        return dbCampaigns;
+      }
+
+      return [];
     });
-
-    if (dbCampaigns.length > 0) {
-      return dbCampaigns;
-    }
-
-    return [];
   }
 
   async createBroadcast(data: any) {

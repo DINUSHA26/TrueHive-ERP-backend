@@ -14,6 +14,7 @@ import {
 } from "@prisma/client";
 import { PrismaService } from "@/infrastructure/database/prisma.service";
 import { RealtimeService } from "@/infrastructure/realtime/realtime.service";
+import { HotQueryCache } from "@/common/cache/hot-query-cache";
 import {
   decryptSecret,
   encryptSecret,
@@ -120,6 +121,12 @@ export class ShippingService {
    * Lists the full Multi-Courier catalog merged with the tenant's saved configurations.
    */
   async getTenantCourierOverview(tenantId: string) {
+    return HotQueryCache.getOrCompute(tenantId, "shipping:overview", 25_000, () =>
+      this.computeTenantCourierOverview(tenantId)
+    );
+  }
+
+  private async computeTenantCourierOverview(tenantId: string) {
     const [catalog, savedConfigs, cityCounts] = await Promise.all([
       Promise.resolve(this.courierFactory.getCatalog()),
       this.prisma.tenantCourierConfig.findMany({

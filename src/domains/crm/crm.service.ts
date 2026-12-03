@@ -1,6 +1,8 @@
 import { Injectable, Logger } from "@nestjs/common";
 import { PrismaService } from "@/infrastructure/database/prisma.service";
 import { RealtimeService } from "@/infrastructure/realtime/realtime.service";
+import { TenantContext } from "@/common/context/tenant-context";
+import { HotQueryCache } from "@/common/cache/hot-query-cache";
 import { WhatsappService } from "../communication-ai/whatsapp/whatsapp.service";
 import { HandoverStatus, LeadStage } from "@prisma/client";
 
@@ -28,60 +30,83 @@ export class CrmService {
   }
 
   /**
-   * Fast-path Chats Querying
+   * Fast-path Chats Querying (L1 cached + capped & projected to slash payload size 5-8x)
    */
   async getChats() {
-    const chatRooms = await this.prisma.chatRoom.findMany({
-      include: {
-        messages: {
-          orderBy: { createdAt: "desc" },
-          take: 250,
+    const tenantId = TenantContext.getTenantId();
+    return HotQueryCache.getOrCompute(tenantId, "crm:chats", 12_000, async () => {
+      const chatRooms = await this.prisma.chatRoom.findMany({
+        select: {
+          id: true,
+          customerName: true,
+          whatsappPhone: true,
+          isAiActive: true,
+          handoverStatus: true,
+          unreadCount: true,
+          lastMessageText: true,
+          lastMessageAt: true,
+          messages: {
+            select: {
+              id: true,
+              direction: true,
+              senderType: true,
+              messageType: true,
+              content: true,
+              createdAt: true,
+              aiToolCalls: true,
+            },
+            orderBy: { createdAt: "desc" },
+            take: 60,
+          },
         },
-      },
-      orderBy: { lastMessageAt: "desc" },
-      take: 50,
-    });
+        orderBy: { lastMessageAt: "desc" },
+        take: 40,
+      });
 
-    return chatRooms.map((r) => ({
-      id: r.id,
-      customerName: r.customerName,
-      whatsappPhone: r.whatsappPhone,
-      isAiActive: r.isAiActive,
-      handoverStatus: r.handoverStatus,
-      unreadCount: r.unreadCount,
-      lastMessageText: r.lastMessageText || "",
-      lastMessageAt: r.lastMessageAt ? this.formatSriLankaTime(r.lastMessageAt) : "Just now",
-      lastMessageAtIso: r.lastMessageAt ? new Date(r.lastMessageAt).toISOString() : undefined,
-      messages: r.messages
-        .slice()
-        .reverse()
-        .map((m) => ({
-          id: m.id,
-          direction: m.direction,
-          senderType: m.senderType,
-          messageType: m.messageType,
-          content: m.content,
-          timestamp: this.formatSriLankaTime(m.createdAt),
-          createdAtIso: new Date(m.createdAt).toISOString(),
-          toolCalls: m.aiToolCalls ? (m.aiToolCalls as string[]) : undefined,
-        })),
-    }));
+      return chatRooms.map((r) => ({
+        id: r.id,
+        customerName: r.customerName,
+        whatsappPhone: r.whatsappPhone,
+        isAiActive: r.isAiActive,
+        handoverStatus: r.handoverStatus,
+        unreadCount: r.unreadCount,
+        lastMessageText: r.lastMessageText || "",
+        lastMessageAt: r.lastMessageAt ? this.formatSriLankaTime(r.lastMessageAt) : "Just now",
+        lastMessageAtIso: r.lastMessageAt ? new Date(r.lastMessageAt).toISOString() : undefined,
+        messages: r.messages
+          .slice()
+          .reverse()
+          .map((m) => ({
+            id: m.id,
+            direction: m.direction,
+            senderType: m.senderType,
+            messageType: m.messageType,
+            content: m.content,
+            timestamp: this.formatSriLankaTime(m.createdAt),
+            createdAtIso: new Date(m.createdAt).toISOString(),
+            ...(m.aiToolCalls ? { toolCalls: m.aiToolCalls as string[] } : {}),
+          })),
+      }));
+    });
   }
 
   /**
    * Leads Pipeline
    */
   async getLeads() {
-    return this.prisma.lead.findMany({
-      include: {
-        callNotes: {
-          orderBy: { createdAt: "desc" },
+    const tenantId = TenantContext.getTenantId();
+    return HotQueryCache.getOrCompute(tenantId, "crm:leads", 15_000, () =>
+      this.prisma.lead.findMany({
+        include: {
+          callNotes: {
+            orderBy: { createdAt: "desc" },
+          },
+          customer: true,
         },
-        customer: true,
-      },
-      orderBy: { updatedAt: "desc" },
-      take: 100,
-    });
+        orderBy: { updatedAt: "desc" },
+        take: 100,
+      })
+    );
   }
 
   /**
@@ -158,10 +183,13 @@ export class CrmService {
    * Customer Directory
    */
   async getCustomers() {
-    return this.prisma.customer.findMany({
-      orderBy: { createdAt: "desc" },
-      take: 200,
-    });
+    const tenantId = TenantContext.getTenantId();
+    return HotQueryCache.getOrCompute(tenantId, "crm:customers", 15_000, () =>
+      this.prisma.customer.findMany({
+        orderBy: { createdAt: "desc" },
+        take: 200,
+      })
+    );
   }
 
   async createCustomer(data: any) {
@@ -222,13 +250,16 @@ export class CrmService {
    * Deals / Qualified Opportunities
    */
   async getDeals() {
-    return this.prisma.lead.findMany({
-      where: {
-        intent: { in: ["HIGH_INTENT", "ENGAGED"] },
-      },
-      orderBy: { updatedAt: "desc" },
-      take: 100,
-    });
+    const tenantId = TenantContext.getTenantId();
+    return HotQueryCache.getOrCompute(tenantId, "crm:deals", 15_000, () =>
+      this.prisma.lead.findMany({
+        where: {
+          intent: { in: ["HIGH_INTENT", "ENGAGED"] },
+        },
+        orderBy: { updatedAt: "desc" },
+        take: 100,
+      })
+    );
   }
 
   /**
@@ -244,7 +275,7 @@ export class CrmService {
       },
       include: {
         messages: {
-          take: 250,
+          take: 60,
           orderBy: { createdAt: "desc" },
         },
       },
@@ -296,7 +327,7 @@ export class CrmService {
       },
       include: {
         messages: {
-          take: 250,
+          take: 60,
           orderBy: { createdAt: "desc" },
         },
       },

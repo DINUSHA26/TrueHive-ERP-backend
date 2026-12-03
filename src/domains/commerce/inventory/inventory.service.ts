@@ -2,6 +2,8 @@ import { Injectable, BadRequestException, NotFoundException } from "@nestjs/comm
 import { PrismaService } from "@/infrastructure/database/prisma.service";
 import { RealtimeService } from "@/infrastructure/realtime/realtime.service";
 import { RedisService } from "@/infrastructure/redis/redis.service";
+import { TenantContext } from "@/common/context/tenant-context";
+import { HotQueryCache } from "@/common/cache/hot-query-cache";
 
 @Injectable()
 export class InventoryService {
@@ -12,6 +14,13 @@ export class InventoryService {
   ) {}
 
   async getInventoryData() {
+    const tenantId = TenantContext.getTenantId();
+    return HotQueryCache.getOrCompute(tenantId, "inventory", 20_000, () =>
+      this.fetchInventoryDataFromDb()
+    );
+  }
+
+  private async fetchInventoryDataFromDb() {
     const [products, ingredients, suppliers, categories] = await Promise.all([
       this.prisma.product.findMany({
         where: { isActive: true },

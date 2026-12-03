@@ -1,5 +1,7 @@
 import { Injectable, Logger, BadRequestException, NotFoundException } from "@nestjs/common";
 import { PrismaService } from "@/infrastructure/database/prisma.service";
+import { TenantContext } from "@/common/context/tenant-context";
+import { HotQueryCache } from "@/common/cache/hot-query-cache";
 
 export interface CashBookEntry {
   id: string;
@@ -18,6 +20,7 @@ export interface CashBookEntry {
 @Injectable()
 export class FinanceService {
   private readonly logger = new Logger(FinanceService.name);
+  private readonly seededTenants = new Set<string>();
 
   constructor(private readonly prisma: PrismaService) {}
 
@@ -26,6 +29,10 @@ export class FinanceService {
    * Matches Business Hub ERP Finance & Accounting Report (Pages 3, 9, 19)
    */
   async ensureDefaultData() {
+    const tenantKey = TenantContext.getTenantId() || "global";
+    if (this.seededTenants.has(tenantKey)) {
+      return;
+    }
     try {
       // Initialize clean Main Cash Drawer account ONLY if tenant has zero accounts
       const accountCount = await this.prisma.financialAccount.count();
@@ -55,6 +62,7 @@ export class FinanceService {
           },
         });
       }
+      this.seededTenants.add(tenantKey);
     } catch (err) {
       this.logger.warn("Initialization of default finance data skipped/failed:", err);
     }
@@ -68,6 +76,13 @@ export class FinanceService {
    * 4. Weekly Forecast & Scenarios (Page 14)
    */
   async getFinancialOverview() {
+    const tenantId = TenantContext.getTenantId();
+    return HotQueryCache.getOrCompute(tenantId, "finance:overview", 15_000, () =>
+      this.computeFinancialOverview()
+    );
+  }
+
+  private async computeFinancialOverview() {
     await this.ensureDefaultData();
 
     // 1. Fetch all raw financial records in parallel

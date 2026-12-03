@@ -1,5 +1,7 @@
 import { Injectable, Logger } from "@nestjs/common";
 import { PrismaService } from "@/infrastructure/database/prisma.service";
+import { TenantContext } from "@/common/context/tenant-context";
+import { HotQueryCache } from "@/common/cache/hot-query-cache";
 import { StockMovementType } from "@prisma/client";
 
 @Injectable()
@@ -9,6 +11,13 @@ export class SuppliersService {
   constructor(private readonly prisma: PrismaService) {}
 
   async getSuppliersData() {
+    const tenantId = TenantContext.getTenantId();
+    return HotQueryCache.getOrCompute(tenantId, "suppliers", 20_000, () =>
+      this.computeSuppliersData()
+    );
+  }
+
+  private async computeSuppliersData() {
     const [suppliers, purchaseOrders, ingredients, products] = await Promise.all([
       this.prisma.supplier.findMany({
         where: { isActive: true },

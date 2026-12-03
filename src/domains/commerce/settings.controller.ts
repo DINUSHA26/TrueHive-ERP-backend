@@ -11,6 +11,7 @@ import { ApiTags, ApiOperation, ApiBearerAuth } from "@nestjs/swagger";
 import { CurrentTenantId } from "@/common/decorators/current-user.decorator";
 import { Roles } from "@/common/decorators/roles.decorator";
 import { PrismaService } from "@/infrastructure/database/prisma.service";
+import { HotQueryCache } from "@/common/cache/hot-query-cache";
 import * as bcrypt from "bcryptjs";
 
 @ApiTags("Settings")
@@ -25,6 +26,13 @@ export class SettingsController {
     if (!tenantId) {
       throw new BadRequestException("Active business tenant context is required");
     }
+
+    return HotQueryCache.getOrCompute(tenantId, "settings", 30_000, () =>
+      this.computeSettings(tenantId)
+    );
+  }
+
+  private async computeSettings(tenantId: string) {
 
     const [tenant, users] = await Promise.all([
       this.prisma.tenant.findUnique({

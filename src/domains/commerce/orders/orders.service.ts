@@ -1,6 +1,8 @@
 import { Injectable, NotFoundException, BadRequestException, Logger } from "@nestjs/common";
 import { PrismaService } from "@/infrastructure/database/prisma.service";
 import { RealtimeService } from "@/infrastructure/realtime/realtime.service";
+import { TenantContext } from "@/common/context/tenant-context";
+import { HotQueryCache } from "@/common/cache/hot-query-cache";
 import { OrderStatus, PaymentMethod, PaymentStatus, OrderSource } from "@prisma/client";
 
 export interface CreateOrderDto {
@@ -62,6 +64,13 @@ export class OrdersService {
    * Get all orders with full details & dashboard KPI statistics
    */
   async getOrdersData() {
+    const tenantId = TenantContext.getTenantId();
+    return HotQueryCache.getOrCompute(tenantId, "orders", 15_000, () =>
+      this.fetchOrdersDataFromDb()
+    );
+  }
+
+  private async fetchOrdersDataFromDb() {
     const today = new Date();
     today.setHours(0, 0, 0, 0);
     const monthStart = new Date(today.getFullYear(), today.getMonth(), 1);
@@ -70,7 +79,20 @@ export class OrdersService {
       this.prisma.order.findMany({
         include: {
           items: {
-            include: { product: true },
+            include: {
+              product: {
+                select: {
+                  id: true,
+                  name: true,
+                  sku: true,
+                  barcode: true,
+                  imageUrl: true,
+                  unit: true,
+                  sellingPrice: true,
+                  calculatedCogs: true,
+                },
+              },
+            },
           },
           customer: true,
           statusHistory: {

@@ -13,7 +13,7 @@ export class CrmController {
   async getView(@Query("view") view?: string) {
     if (view === "chats") {
       const chats = await this.crmService.getChats();
-      return { success: true, chats, chatRooms: chats, totalUnread: chats.reduce((acc, c) => acc + (c.unreadCount || 0), 0) };
+      return { success: true, chats, totalUnread: chats.reduce((acc, c) => acc + (c.unreadCount || 0), 0) };
     }
     if (view === "leads") {
       const leads = await this.crmService.getLeads();
@@ -38,7 +38,6 @@ export class CrmController {
     return {
       success: true,
       chats,
-      chatRooms: chats,
       leads,
       customers,
       stats: {

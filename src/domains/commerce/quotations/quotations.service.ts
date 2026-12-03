@@ -1,6 +1,8 @@
 import { Injectable, NotFoundException, BadRequestException, Logger } from "@nestjs/common";
 import { PrismaService } from "@/infrastructure/database/prisma.service";
 import { RealtimeService, CHANNELS } from "@/infrastructure/realtime/realtime.service";
+import { TenantContext } from "@/common/context/tenant-context";
+import { HotQueryCache } from "@/common/cache/hot-query-cache";
 import { CreateQuotationDto, ConvertToInvoiceDto } from "./dto/create-quotation.dto";
 import { QuotationStatus, OrderSource, OrderStatus, PaymentMethod, PaymentStatus } from "@prisma/client";
 
@@ -66,6 +68,14 @@ export class QuotationsService {
    * List all quotations with optional search query
    */
   async getQuotations(query?: string) {
+    const tenantId = TenantContext.getTenantId();
+    const cacheKey = query?.trim() ? `quotations:${query.trim().toLowerCase()}` : "quotations:all";
+    return HotQueryCache.getOrCompute(tenantId, cacheKey, 15_000, () =>
+      this.computeQuotations(query)
+    );
+  }
+
+  private async computeQuotations(query?: string) {
     const where: any = {};
     if (query && query.trim()) {
       const q = query.trim();

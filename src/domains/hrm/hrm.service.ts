@@ -1,5 +1,7 @@
 import { Injectable, Logger, NotFoundException, BadRequestException } from "@nestjs/common";
 import { PrismaService } from "@/infrastructure/database/prisma.service";
+import { TenantContext } from "@/common/context/tenant-context";
+import { HotQueryCache } from "@/common/cache/hot-query-cache";
 
 export interface CreateEmployeeDto {
   empId?: string;
@@ -52,38 +54,41 @@ export class HrmService {
   // 1. EMPLOYEE MASTER DIRECTORY
   // ==========================================
   async getEmployees(search?: string, status?: string) {
+    const tenantId = TenantContext.getTenantId();
+    const cacheKey = `hrm:employees:${status || "ALL"}:${search?.trim() || ""}`;
+    return HotQueryCache.getOrCompute(tenantId, cacheKey, 15_000, async () => {
+      const where: any = {};
+      if (status && status !== "ALL") {
+        where.status = status;
+      }
+      if (search && search.trim()) {
+        const q = search.trim();
+        where.OR = [
+          { empId: { contains: q, mode: "insensitive" } },
+          { name: { contains: q, mode: "insensitive" } },
+          { phone: { contains: q, mode: "insensitive" } },
+        ];
+      }
 
-    const where: any = {};
-    if (status && status !== "ALL") {
-      where.status = status;
-    }
-    if (search && search.trim()) {
-      const q = search.trim();
-      where.OR = [
-        { empId: { contains: q, mode: "insensitive" } },
-        { name: { contains: q, mode: "insensitive" } },
-        { phone: { contains: q, mode: "insensitive" } },
-      ];
-    }
-
-    const employees = await this.prisma.employee.findMany({
-      where,
-      orderBy: { empId: "asc" },
-      include: {
-        _count: {
-          select: {
-            attendances: true,
-            advances: true,
+      const employees = await this.prisma.employee.findMany({
+        where,
+        orderBy: { empId: "asc" },
+        include: {
+          _count: {
+            select: {
+              attendances: true,
+              advances: true,
+            },
           },
         },
-      },
-    });
+      });
 
-    return {
-      success: true,
-      employees,
-      total: employees.length,
-    };
+      return {
+        success: true,
+        employees,
+        total: employees.length,
+      };
+    });
   }
 
   async getEmployeeById(id: string) {
@@ -177,38 +182,42 @@ export class HrmService {
   // 3. DAILY ATTENDANCE & MONTHLY REPORT
   // ==========================================
   async getDailyAttendance(dateString?: string) {
+    const tenantId = TenantContext.getTenantId();
     const targetDate = dateString || new Date().toISOString().split("T")[0];
-    const employees = await this.prisma.employee.findMany({
-      where: { status: "ACTIVE" },
-      orderBy: { empId: "asc" },
-    });
+    return HotQueryCache.getOrCompute(tenantId, `hrm:attendance:${targetDate}`, 15_000, async () => {
+      const [employees, records] = await Promise.all([
+        this.prisma.employee.findMany({
+          where: { status: "ACTIVE" },
+          orderBy: { empId: "asc" },
+        }),
+        this.prisma.attendanceRecord.findMany({
+          where: { date: targetDate },
+        }),
+      ]);
 
-    const records = await this.prisma.attendanceRecord.findMany({
-      where: { date: targetDate },
-    });
+      const recordMap = new Map<string, any>();
+      records.forEach((r) => recordMap.set(r.employeeId, r));
 
-    const recordMap = new Map<string, any>();
-    records.forEach((r) => recordMap.set(r.employeeId, r));
+      const attendanceList = employees.map((emp) => {
+        const rec = recordMap.get(emp.id);
+        return {
+          id: rec ? rec.id : `draft-${emp.id}`,
+          employeeId: emp.id,
+          empId: emp.empId,
+          employeeName: emp.name,
+          date: targetDate,
+          status: rec ? rec.status : "PRESENT",
+          notes: rec?.notes || "",
+          isSaved: Boolean(rec),
+        };
+      });
 
-    const attendanceList = employees.map((emp) => {
-      const rec = recordMap.get(emp.id);
       return {
-        id: rec ? rec.id : `draft-${emp.id}`,
-        employeeId: emp.id,
-        empId: emp.empId,
-        employeeName: emp.name,
+        success: true,
         date: targetDate,
-        status: rec ? rec.status : "PRESENT",
-        notes: rec?.notes || "",
-        isSaved: Boolean(rec),
+        attendance: attendanceList,
       };
     });
-
-    return {
-      success: true,
-      date: targetDate,
-      attendance: attendanceList,
-    };
   }
 
   async saveBatchAttendance(dto: BatchAttendanceDto) {
@@ -246,68 +255,79 @@ export class HrmService {
   }
 
   async getMonthlyAttendanceReport(month: number, year: number) {
+    const tenantId = TenantContext.getTenantId();
     const monthStr = String(month).padStart(2, "0");
     const prefix = `${year}-${monthStr}`;
 
-    const employees = await this.prisma.employee.findMany({
-      where: { status: "ACTIVE" },
-      orderBy: { empId: "asc" },
-    });
+    return HotQueryCache.getOrCompute(tenantId, `hrm:att-report:${prefix}`, 20_000, async () => {
+      const [employees, records] = await Promise.all([
+        this.prisma.employee.findMany({
+          where: { status: "ACTIVE" },
+          orderBy: { empId: "asc" },
+        }),
+        this.prisma.attendanceRecord.findMany({
+          where: {
+            date: { startsWith: prefix },
+          },
+        }),
+      ]);
 
-    const records = await this.prisma.attendanceRecord.findMany({
-      where: {
-        date: { startsWith: prefix },
-      },
-    });
+      const report = employees.map((emp) => {
+        const empRecords = records.filter((r) => r.employeeId === emp.id);
+        let presentDays = 0;
+        let halfDays = 0;
+        let leaves = 0;
+        let absents = 0;
+        let totalUnits = 0;
 
-    const report = employees.map((emp) => {
-      const empRecords = records.filter((r) => r.employeeId === emp.id);
-      let presentDays = 0;
-      let halfDays = 0;
-      let leaves = 0;
-      let absents = 0;
-      let totalUnits = 0;
+        empRecords.forEach((r) => {
+          if (r.status === "PRESENT") {
+            presentDays += 1;
+            totalUnits += 1.0;
+          } else if (r.status === "HALF_DAY") {
+            halfDays += 1;
+            totalUnits += 0.5;
+          } else if (r.status === "LEAVE") {
+            leaves += 1;
+            totalUnits += 1.0;
+          } else if (r.status === "ABSENT") {
+            absents += 1;
+          }
+        });
 
-      empRecords.forEach((r) => {
-        if (r.status === "PRESENT") {
-          presentDays += 1;
-          totalUnits += 1.0;
-        } else if (r.status === "HALF_DAY") {
-          halfDays += 1;
-          totalUnits += 0.5;
-        } else if (r.status === "LEAVE") {
-          leaves += 1;
-          totalUnits += 1.0;
-        } else if (r.status === "ABSENT") {
-          absents += 1;
-        }
+        return {
+          employeeId: emp.id,
+          empId: emp.empId,
+          employeeName: emp.name,
+          presentDays,
+          halfDays,
+          leaves,
+          absents,
+          totalWorkingDays: totalUnits,
+        };
       });
 
       return {
-        employeeId: emp.id,
-        empId: emp.empId,
-        employeeName: emp.name,
-        presentDays,
-        halfDays,
-        leaves,
-        absents,
-        totalWorkingDays: totalUnits,
+        success: true,
+        month,
+        year,
+        monthName: new Date(year, month - 1, 1).toLocaleString("en-US", { month: "long" }),
+        report,
       };
     });
-
-    return {
-      success: true,
-      month,
-      year,
-      monthName: new Date(year, month - 1, 1).toLocaleString("en-US", { month: "long" }),
-      report,
-    };
   }
 
   // ==========================================
   // 4. SALARY ADVANCES LOG
   // ==========================================
   async getAdvances(monthString?: string) {
+    const tenantId = TenantContext.getTenantId();
+    return HotQueryCache.getOrCompute(tenantId, `hrm:advances:${monthString || "ALL"}`, 15_000, () =>
+      this.computeAdvances(monthString)
+    );
+  }
+
+  private async computeAdvances(monthString?: string) {
     const where: any = {};
     if (monthString && monthString !== "ALL") {
       where.monthString = monthString;
@@ -399,28 +419,33 @@ export class HrmService {
   // 5. MONTHLY SALARY SHEET & STATUTORY ENGINE
   // ==========================================
   async getMonthlySalarySheet(month: number, year: number) {
+    const tenantId = TenantContext.getTenantId();
+    const monthStr = String(month).padStart(2, "0");
+    const monthKey = `${year}-${monthStr}`;
+    return HotQueryCache.getOrCompute(tenantId, `hrm:salary:${monthKey}`, 15_000, () =>
+      this.computeMonthlySalarySheet(month, year)
+    );
+  }
+
+  private async computeMonthlySalarySheet(month: number, year: number) {
     const monthStr = String(month).padStart(2, "0");
     const monthKey = `${year}-${monthStr}`;
 
-    const employees = await this.prisma.employee.findMany({
-      where: { status: "ACTIVE" },
-      orderBy: { empId: "asc" },
-    });
-
-    // Fetch attendance for working days computation
-    const attendanceRecords = await this.prisma.attendanceRecord.findMany({
-      where: { date: { startsWith: monthKey } },
-    });
-
-    // Fetch advances logged for this month
-    const advances = await this.prisma.salaryAdvance.findMany({
-      where: { monthString: monthKey },
-    });
-
-    // Fetch any saved payroll records
-    const savedRecords = await this.prisma.payrollRecord.findMany({
-      where: { monthKey },
-    });
+    const [employees, attendanceRecords, advances, savedRecords] = await Promise.all([
+      this.prisma.employee.findMany({
+        where: { status: "ACTIVE" },
+        orderBy: { empId: "asc" },
+      }),
+      this.prisma.attendanceRecord.findMany({
+        where: { date: { startsWith: monthKey } },
+      }),
+      this.prisma.salaryAdvance.findMany({
+        where: { monthString: monthKey },
+      }),
+      this.prisma.payrollRecord.findMany({
+        where: { monthKey },
+      }),
+    ]);
     const savedMap = new Map<string, any>();
     savedRecords.forEach((sr) => savedMap.set(sr.employeeId, sr));
 

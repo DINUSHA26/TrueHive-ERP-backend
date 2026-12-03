@@ -1,5 +1,7 @@
 import { Injectable, Logger, BadRequestException, NotFoundException } from "@nestjs/common";
 import { PrismaService } from "@/infrastructure/database/prisma.service";
+import { TenantContext } from "@/common/context/tenant-context";
+import { HotQueryCache } from "@/common/cache/hot-query-cache";
 
 @Injectable()
 export class CatalogService {
@@ -8,106 +10,121 @@ export class CatalogService {
   constructor(private readonly prisma: PrismaService) {}
 
   async getProducts(params?: { search?: string; categoryId?: string; status?: string }) {
-    const where: any = {};
-    if (params?.search) {
-      where.OR = [
-        { name: { contains: params.search, mode: "insensitive" } },
-        { sku: { contains: params.search, mode: "insensitive" } },
-        { barcode: { contains: params.search, mode: "insensitive" } },
-      ];
-    }
-    if (params?.categoryId && params.categoryId !== "all") {
-      where.categoryId = params.categoryId;
-    }
-    if (params?.status === "active") {
-      where.isActive = true;
-    } else if (params?.status === "inactive") {
-      where.isActive = false;
-    }
+    const tenantId = TenantContext.getTenantId();
+    const cacheKey =
+      !params?.search && (!params?.categoryId || params?.categoryId === "all") && !params?.status
+        ? "catalog:products"
+        : `catalog:products:${params?.search || ""}:${params?.categoryId || ""}:${params?.status || ""}`;
 
-    const [products, totalCount, activeCount, lowStockCount] = await Promise.all([
-      this.prisma.product.findMany({
-        where,
-        include: {
-          category: true,
-          variants: true,
-          bomItems: { include: { ingredient: true } },
+    return HotQueryCache.getOrCompute(tenantId, cacheKey, 20_000, async () => {
+      const where: any = {};
+      if (params?.search) {
+        where.OR = [
+          { name: { contains: params.search, mode: "insensitive" } },
+          { sku: { contains: params.search, mode: "insensitive" } },
+          { barcode: { contains: params.search, mode: "insensitive" } },
+        ];
+      }
+      if (params?.categoryId && params.categoryId !== "all") {
+        where.categoryId = params.categoryId;
+      }
+      if (params?.status === "active") {
+        where.isActive = true;
+      } else if (params?.status === "inactive") {
+        where.isActive = false;
+      }
+
+      const [products, totalCount, activeCount, lowStockCount] = await Promise.all([
+        this.prisma.product.findMany({
+          where,
+          include: {
+            category: true,
+            variants: true,
+            bomItems: { include: { ingredient: true } },
+          },
+          orderBy: { createdAt: "desc" },
+        }),
+        this.prisma.product.count(),
+        this.prisma.product.count({ where: { isActive: true } }),
+        this.prisma.product.count({ where: { isActive: true, currentStock: { lte: 5 } } }),
+      ]);
+
+      return {
+        success: true,
+        products,
+        stats: {
+          totalProducts: totalCount,
+          activeProducts: activeCount,
+          lowStockProducts: lowStockCount,
         },
-        orderBy: { createdAt: "desc" },
-      }),
-      this.prisma.product.count(),
-      this.prisma.product.count({ where: { isActive: true } }),
-      this.prisma.product.count({ where: { isActive: true, currentStock: { lte: 5 } } }),
-    ]);
-
-    return {
-      success: true,
-      products,
-      stats: {
-        totalProducts: totalCount,
-        activeProducts: activeCount,
-        lowStockProducts: lowStockCount,
-      },
-    };
+      };
+    });
   }
 
   async getCategories(params?: { search?: string; status?: string }) {
-    const categories = await this.prisma.category.findMany({
-      where: {
-        parentId: null,
-        ...(params?.search
-          ? {
-              OR: [
-                { name: { contains: params.search, mode: "insensitive" } },
-                { description: { contains: params.search, mode: "insensitive" } },
-              ],
-            }
-          : {}),
-        ...(params?.status === "active"
-          ? { isActive: true }
-          : params?.status === "inactive"
-          ? { isActive: false }
-          : {}),
-      },
-      include: {
-        children: {
-          include: { _count: { select: { products: true } } },
-          orderBy: { sortOrder: "asc" },
+    const tenantId = TenantContext.getTenantId();
+    const cacheKey =
+      !params?.search && !params?.status
+        ? "catalog:categories"
+        : `catalog:categories:${params?.search || ""}:${params?.status || ""}`;
+
+    return HotQueryCache.getOrCompute(tenantId, cacheKey, 20_000, async () => {
+      const [categories, allCount, rootCount, activeCount, productCount, flatCategories] =
+        await Promise.all([
+          this.prisma.category.findMany({
+            where: {
+              parentId: null,
+              ...(params?.search
+                ? {
+                    OR: [
+                      { name: { contains: params.search, mode: "insensitive" } },
+                      { description: { contains: params.search, mode: "insensitive" } },
+                    ],
+                  }
+                : {}),
+              ...(params?.status === "active"
+                ? { isActive: true }
+                : params?.status === "inactive"
+                ? { isActive: false }
+                : {}),
+            },
+            include: {
+              children: {
+                include: { _count: { select: { products: true } } },
+                orderBy: { sortOrder: "asc" },
+              },
+              _count: { select: { products: true } },
+            },
+            orderBy: { sortOrder: "asc" },
+          }),
+          this.prisma.category.count(),
+          this.prisma.category.count({ where: { parentId: null } }),
+          this.prisma.category.count({ where: { isActive: true } }),
+          this.prisma.product.count(),
+          this.prisma.category.findMany({
+            orderBy: { name: "asc" },
+            select: {
+              id: true,
+              name: true,
+              slug: true,
+              parentId: true,
+              isActive: true,
+            },
+          }),
+        ]);
+
+      return {
+        success: true,
+        categories,
+        flatCategories,
+        stats: {
+          totalCategories: allCount,
+          rootCategories: rootCount,
+          activeCategories: activeCount,
+          totalProducts: productCount,
         },
-        _count: { select: { products: true } },
-      },
-      orderBy: { sortOrder: "asc" },
+      };
     });
-
-    const [allCount, rootCount, activeCount, productCount] = await Promise.all([
-      this.prisma.category.count(),
-      this.prisma.category.count({ where: { parentId: null } }),
-      this.prisma.category.count({ where: { isActive: true } }),
-      this.prisma.product.count(),
-    ]);
-
-    const flatCategories = await this.prisma.category.findMany({
-      orderBy: { name: "asc" },
-      select: {
-        id: true,
-        name: true,
-        slug: true,
-        parentId: true,
-        isActive: true,
-      },
-    });
-
-    return {
-      success: true,
-      categories,
-      flatCategories,
-      stats: {
-        totalCategories: allCount,
-        rootCategories: rootCount,
-        activeCategories: activeCount,
-        totalProducts: productCount,
-      },
-    };
   }
 
   async createCategory(data: {

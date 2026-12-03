@@ -1,6 +1,8 @@
 import { Injectable, NotFoundException, BadRequestException, Logger } from "@nestjs/common";
 import { PrismaService } from "@/infrastructure/database/prisma.service";
 import { RealtimeService, CHANNELS } from "@/infrastructure/realtime/realtime.service";
+import { TenantContext } from "@/common/context/tenant-context";
+import { HotQueryCache } from "@/common/cache/hot-query-cache";
 import { CreateInvoiceDto, RecordInvoicePaymentDto, VoidInvoiceDto } from "./dto/create-invoice.dto";
 import { InvoiceStatus, InvoiceType } from "@prisma/client";
 
@@ -39,6 +41,21 @@ export class InvoicesService {
    * List all invoices with comprehensive filters (Search, Date, Month, Range)
    */
   async getInvoices(filters?: {
+    search?: string;
+    date?: string;
+    month?: string;
+    fromDate?: string;
+    toDate?: string;
+    status?: string;
+  }) {
+    const tenantId = TenantContext.getTenantId();
+    const key = `invoices:list:${filters?.search || ""}:${filters?.status || "ALL"}:${filters?.date || ""}:${filters?.month || ""}:${filters?.fromDate || ""}:${filters?.toDate || ""}`;
+    return HotQueryCache.getOrCompute(tenantId, key, 15_000, () =>
+      this.computeInvoices(filters)
+    );
+  }
+
+  private async computeInvoices(filters?: {
     search?: string;
     date?: string;
     month?: string;
@@ -114,6 +131,13 @@ export class InvoicesService {
    * Aggregate statistics matching LKpos screen (Page 2, Figure 1)
    */
   async getInvoiceStats() {
+    const tenantId = TenantContext.getTenantId();
+    return HotQueryCache.getOrCompute(tenantId, "invoices:stats", 15_000, () =>
+      this.computeInvoiceStats()
+    );
+  }
+
+  private async computeInvoiceStats() {
     const invoices = await this.prisma.invoice.findMany({
       select: {
         totalAmount: true,

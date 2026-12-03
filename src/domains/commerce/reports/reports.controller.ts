@@ -2,6 +2,7 @@ import { Controller, Get, Post, Body } from "@nestjs/common";
 import { ApiTags, ApiOperation, ApiBearerAuth } from "@nestjs/swagger";
 import { CurrentTenantId } from "@/common/decorators/current-user.decorator";
 import { PrismaService } from "@/infrastructure/database/prisma.service";
+import { HotQueryCache } from "@/common/cache/hot-query-cache";
 
 @ApiTags("Commerce")
 @ApiBearerAuth()
@@ -18,15 +19,17 @@ export class ReportsController {
   @Get("google")
   @ApiOperation({ summary: "Get tenant-scoped Google Docs & Sheets executive sync history" })
   async getGoogleReports(@CurrentTenantId() tenantId: string) {
-    const history = await this.prisma.googleReportSync.findMany({
-      where: tenantId ? { tenantId } : undefined,
-      orderBy: { lastSyncedAt: "desc" },
-      take: 20,
+    return HotQueryCache.getOrCompute(tenantId, "reports:google", 20_000, async () => {
+      const history = await this.prisma.googleReportSync.findMany({
+        where: tenantId ? { tenantId } : undefined,
+        orderBy: { lastSyncedAt: "desc" },
+        take: 20,
+      });
+      return {
+        success: true,
+        history,
+      };
     });
-    return {
-      success: true,
-      history,
-    };
   }
 
   @Post("google")
