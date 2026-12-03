@@ -8,6 +8,7 @@ export interface CreateOrderDto {
   customerPhone: string;
   secondaryPhone?: string;
   deliveryCity?: string;
+  courierCityId?: number;
   shippingAddress?: string;
   source?: "WHATSAPP_AI" | "POS_TERMINAL" | "MANUAL_DASHBOARD";
   paymentMethod?: "COD" | "CASH" | "CARD" | "BANK_TRANSFER" | "CREDIT";
@@ -74,6 +75,10 @@ export class OrdersService {
           customer: true,
           statusHistory: {
             orderBy: { createdAt: "desc" },
+          },
+          courierShipments: {
+            orderBy: { createdAt: "desc" },
+            take: 2,
           },
         },
         orderBy: { createdAt: "desc" },
@@ -149,6 +154,7 @@ export class OrdersService {
         items: { include: { product: true } },
         customer: true,
         statusHistory: { orderBy: { createdAt: "desc" } },
+        courierShipments: { orderBy: { createdAt: "desc" } },
       },
     });
 
@@ -238,6 +244,7 @@ export class OrdersService {
           customerPhone: dto.customerPhone.trim(),
           secondaryPhone: dto.secondaryPhone?.trim() || null,
           deliveryCity: dto.deliveryCity?.trim() || null,
+          courierCityId: dto.courierCityId ? Number(dto.courierCityId) : null,
           shippingAddress: dto.shippingAddress?.trim() || (isPickup ? "Store Pickup (In-Store Handover)" : null),
           source: (dto.source as OrderSource) || OrderSource.MANUAL_DASHBOARD,
           status: isPickup ? OrderStatus.DELIVERED : OrderStatus.CONFIRMED,

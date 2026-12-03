@@ -67,6 +67,9 @@ model Tenant {
   quotations           Quotation[]
   invoices             Invoice[]
   employees            Employee[]
+  courierConfigs       TenantCourierConfig[]
+  courierShipments     CourierShipment[]
+  courierApiLogs       CourierApiLog[]
 
   @@index([email])
   @@index([status])
@@ -546,6 +549,8 @@ enum OrderStatus {
   READY_TO_SHIP
   SHIPPED
   DELIVERED
+  DELIVERY_FAILED
+  RETURNED
   COMPLETED
   CANCELLED
 }
@@ -594,7 +599,8 @@ model Order {
   notes            String?
   secondaryPhone       String?
   deliveryCity         String?
-  courierPartner       String?              // e.g. Prompt, Koombiyo, Standard Courier, Domex, Pronto
+  courierCityId        Int?                 // Courier provider numeric city ID (e.g. Trans Express city_id)
+  courierPartner       String?              // e.g. Trans Express, Prompt Express, Koombiyo, Domex, Pronto
   trackingNumber       String?              // e.g. TRK-12345
   expectedDeliveryDate DateTime?
   codAmount            Float?
@@ -612,6 +618,7 @@ model Order {
   statusHistory    OrderStatusHistory[]
   quotations       Quotation[]
   invoice          Invoice?
+  courierShipments CourierShipment[]
 
   @@unique([tenantId, orderNumber])
   @@unique([tenantId, barcode])
@@ -1232,6 +1239,138 @@ model PayrollRecord {
   @@unique([employeeId, monthKey])
   @@index([monthKey])
 }
+
+// ============================================================================
+// 11. MULTI-COURIER SHIPPING & LOGISTICS HUB (Adapter + Factory Architecture)
+// ============================================================================
+
+enum CourierProvider {
+  TRANS_EXPRESS
+  KOOMBIYO
+  DOMEX
+  PROMPT_EXPRESS
+  FARDAR_EXPRESS
+  PRONTO
+  ROYAL_EXPRESS
+}
+
+enum CourierEnvironment {
+  STAGING
+  PRODUCTION
+}
+
+enum CourierWaybillMode {
+  AUTO
+  MANUAL
+}
+
+enum NormalizedShipmentStatus {
+  PENDING
+  BOOKED
+  PICKED_UP
+  IN_TRANSIT
+  OUT_FOR_DELIVERY
+  DELIVERED
+  DELIVERY_FAILED
+  RETURNED_TO_CLIENT
+  RETURN_RECEIVED
+  CANCELLED
+}
+
+model TenantCourierConfig {
+  id                   String             @id @default(cuid())
+  tenantId             String
+  provider             CourierProvider
+  displayName          String?
+  isActive             Boolean            @default(true)
+  isDefault            Boolean            @default(false)
+  environment          CourierEnvironment @default(PRODUCTION)
+  waybillMode          CourierWaybillMode @default(AUTO)
+  authMethod           String             @default("BEARER_TOKEN") // BEARER_TOKEN | LOGIN_CREDENTIALS | API_KEY_SECRET
+  encryptedCredentials String             @db.Text // AES-256-GCM JSON { apiKey, email, password, etc. }
+  cachedAuthToken      String?            @db.Text
+  tokenExpiresAt       DateTime?
+  autoSendWhatsApp     Boolean            @default(true)
+  lastVerifiedAt       DateTime?
+  createdAt            DateTime           @default(now())
+  updatedAt            DateTime           @updatedAt
+
+  tenant               Tenant             @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, provider])
+  @@index([tenantId, isActive])
+}
+
+model CourierShipment {
+  id                 String                   @id @default(cuid())
+  tenantId           String
+  orderId            String
+  provider           CourierProvider
+  waybillId          String
+  externalOrderId    String?
+  waybillMode        CourierWaybillMode       @default(AUTO)
+  environment        CourierEnvironment       @default(PRODUCTION)
+  cityId             Int?
+  cityName           String?
+  districtName       String?
+  codAmount          Float                    @default(0)
+  courierCharge      Float?
+  weightGrams        Float?
+  normalizedStatus   NormalizedShipmentStatus @default(BOOKED)
+  rawStatus          String?
+  statusHistoryJson  Json?
+  dispatchedAt       DateTime                 @default(now())
+  deliveredAt        DateTime?
+  returnReceivedAt   DateTime?
+  lastSyncedAt       DateTime?
+  createdAt          DateTime                 @default(now())
+  updatedAt          DateTime                 @updatedAt
+
+  tenant             Tenant                   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  order              Order                    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, provider, waybillId])
+  @@index([tenantId, waybillId])
+  @@index([orderId])
+  @@index([tenantId, normalizedStatus])
+}
+
+model CourierCityCache {
+  id           String          @id @default(cuid())
+  provider     CourierProvider
+  provinceId   Int?
+  provinceName String?
+  districtId   Int?
+  districtName String?
+  cityId       Int
+  cityName     String
+  updatedAt    DateTime        @updatedAt
+
+  @@unique([provider, cityId])
+  @@index([provider, cityName])
+  @@index([provider, districtId])
+}
+
+model CourierApiLog {
+  id             String          @id @default(cuid())
+  tenantId       String
+  provider       CourierProvider
+  action         String          // AUTH | LOCATION_SYNC | DISPATCH_SINGLE | DISPATCH_BULK | TRACKING | RETURN_RECEIVE | REMITTANCE_SYNC
+  endpoint       String
+  requestPayload Json?
+  responseBody   Json?
+  httpStatus     Int?
+  isSuccess      Boolean         @default(true)
+  errorMessage   String?
+  durationMs     Int?
+  createdAt      DateTime        @default(now())
+
+  tenant         Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, createdAt])
+  @@index([tenantId, provider])
+}
+
 
 
 

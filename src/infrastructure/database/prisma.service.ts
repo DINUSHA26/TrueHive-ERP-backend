@@ -25,6 +25,9 @@ const TENANT_SCOPED_MODELS = new Set<string>([
   "Quotation",
   "Invoice",
   "Employee",
+  "TenantCourierConfig",
+  "CourierShipment",
+  "CourierApiLog",
 ]);
 
 const CHILD_RELATION_TENANT_MAP: Record<string, string> = {

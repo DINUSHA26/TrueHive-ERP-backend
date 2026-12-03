@@ -18,6 +18,7 @@ import { CommerceModule } from "./domains/commerce/commerce.module";
 import { FinanceModule } from "./domains/finance/finance.module";
 import { HrmModule } from "./domains/hrm/hrm.module";
 import { CreditModule } from "./domains/credit/credit.module";
+import { ShippingModule } from "./domains/shipping/shipping.module";
 
 // Common
 import { AllExceptionsFilter } from "./common/filters/http-exception.filter";
@@ -48,6 +49,7 @@ import { TenantContextInterceptor } from "./common/context/tenant-context.interc
     FinanceModule,
     HrmModule,
     CreditModule,
+    ShippingModule,
   ],
   controllers: [AppController],
   providers: [
