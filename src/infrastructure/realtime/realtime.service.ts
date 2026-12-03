@@ -1,6 +1,6 @@
 import { Injectable, Logger } from "@nestjs/common";
-// eslint-disable-next-line @typescript-eslint/no-var-requires
-const Pusher = require("pusher");
+import { TenantContext } from "@/common/context/tenant-context";
+import { RealtimeGateway } from "./realtime.gateway";
 
 export const CHANNELS = {
   LIVE_CHAT: "presence-live-chat",
@@ -12,44 +12,39 @@ export const CHANNELS = {
 @Injectable()
 export class RealtimeService {
   private readonly logger = new Logger(RealtimeService.name);
-  private pusher: any = null;
 
-  constructor() {
-    const appId = process.env.PUSHER_APP_ID;
-    const key = process.env.PUSHER_KEY;
-    const secret = process.env.PUSHER_SECRET;
-    const cluster = process.env.PUSHER_CLUSTER || "ap2";
+  constructor(private readonly gateway: RealtimeGateway) {}
 
-    if (appId && key && secret) {
-      this.pusher = new Pusher({
-        appId,
-        key,
-        secret,
-        cluster,
-        useTLS: true,
-      });
-      this.logger.log(`✅ Pusher Real-time initialized on cluster: ${cluster}`);
-    } else {
-      this.logger.warn("⚠️ Pusher credentials incomplete; real-time broadcast disabled");
-    }
+  /**
+   * Resolves a strict tenant-scoped Socket.IO room so live updates never leak across workspaces.
+   * Example: "presence-live-chat" -> "tenant-<tenantId>-presence-live-chat"
+   */
+  resolveTenantChannel(baseChannel: string, explicitTenantId?: string): string {
+    if (baseChannel.startsWith("tenant-")) return baseChannel;
+    const tid = explicitTenantId || TenantContext.getTenantId();
+    return tid ? `tenant-${tid}-${baseChannel}` : baseChannel;
   }
 
-  async broadcast(channel: string, event: string, data: any): Promise<boolean> {
-    if (!this.pusher) return false;
+  async broadcast(
+    channel: string,
+    event: string,
+    data: any,
+    explicitTenantId?: string,
+  ): Promise<boolean> {
+    const targetChannel = this.resolveTenantChannel(channel, explicitTenantId);
     try {
-      await this.pusher.trigger(channel, event, data);
-      return true;
+      return this.gateway.emitToChannel(targetChannel, event, data);
     } catch (err: any) {
-      this.logger.warn(`Pusher broadcast failed (${channel} / ${event}): ${err.message}`);
+      this.logger.error(`WebSocket Broadcast Failed [${targetChannel}/${event}]: ${err?.message || err}`);
       return false;
     }
   }
 
-  async broadcastChat(event: string, data: any) {
-    return this.broadcast(CHANNELS.LIVE_CHAT, event, data);
+  async broadcastChat(event: string, data: any, explicitTenantId?: string) {
+    return this.broadcast(CHANNELS.LIVE_CHAT, event, data, explicitTenantId);
   }
 
-  async broadcastStock(event: string, data: any) {
-    return this.broadcast(CHANNELS.POS_STOCK, event, data);
+  async broadcastStock(event: string, data: any, explicitTenantId?: string) {
+    return this.broadcast(CHANNELS.POS_STOCK, event, data, explicitTenantId);
   }
 }

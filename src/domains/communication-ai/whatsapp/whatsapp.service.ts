@@ -1,33 +1,85 @@
-import { Injectable, Logger } from "@nestjs/common";
+import {
+  Injectable,
+  Logger,
+  BadRequestException,
+  ConflictException,
+  NotFoundException,
+} from "@nestjs/common";
+import * as crypto from "crypto";
 import { PrismaService } from "@/infrastructure/database/prisma.service";
 import { RedisService } from "@/infrastructure/redis/redis.service";
 import { RealtimeService } from "@/infrastructure/realtime/realtime.service";
+import { TenantContext } from "@/common/context/tenant-context";
+import {
+  encryptSecret,
+  decryptSecret,
+  maskSecret,
+} from "@/common/crypto/token-cipher";
 import { AiAgentService } from "../ai-agent/ai-agent.service";
+import { TenantStatus } from "@prisma/client";
+
+export interface SaveWhatsAppConfigDto {
+  phoneNumberId: string;
+  wabaId?: string;
+  accessToken?: string;
+  webhookVerifyToken?: string;
+  displayPhoneNumber?: string;
+  verifiedBusinessName?: string;
+  adminAlertPhone?: string;
+  isAiAutoReplyEnabled?: boolean;
+  aiSystemInstructions?: string;
+  verifyNow?: boolean;
+  graphBaseUrl?: string;
+}
+
+interface ResolvedTenantWaCredentials {
+  tenantId: string | null;
+  tenantSlug: string;
+  tenantName: string;
+  phoneNumberId: string;
+  accessToken: string;
+  adminAlertPhone: string;
+  isAiAutoReplyEnabled: boolean;
+  isConfigured: boolean;
+  graphBaseUrl: string;
+}
 
 @Injectable()
 export class WhatsappService {
   private readonly logger = new Logger(WhatsappService.name);
 
-  private get accessToken() {
-    return process.env.WHATSAPP_ACCESS_TOKEN || "";
-  }
-  private get phoneNumberId() {
-    return process.env.WHATSAPP_PHONE_NUMBER_ID || "";
-  }
-  private get apiVersion() {
+  private get defaultApiVersion() {
     return process.env.WHATSAPP_API_VERSION || "v21.0";
+  }
+
+  private get defaultGraphBaseUrl() {
+    return (process.env.META_GRAPH_API_URL || "https://graph.facebook.com").replace(
+      /\/$/,
+      ""
+    );
   }
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly redis: RedisService,
     private readonly realtime: RealtimeService,
-    private readonly aiAgent: AiAgentService,
+    private readonly aiAgent: AiAgentService
   ) {}
 
-  /**
-   * Normalize Sri Lankan & International phone numbers (e.g. 0765731249 -> 94765731249)
-   */
+  getCentralWebhookUrl(): string {
+    const publicBase = (
+      process.env.BACKEND_PUBLIC_URL ||
+      process.env.API_PUBLIC_URL ||
+      process.env.NEXT_PUBLIC_API_URL ||
+      "https://truehive-erp-backend.cvnv925ffnxyj.ap-southeast-1.cs.amazonlightsail.com/api/v1"
+    ).replace(/\/$/, "");
+
+    if (publicBase.endsWith("/api/v1")) {
+      return `${publicBase}/webhooks/whatsapp`;
+    }
+    return `${publicBase}/api/v1/webhooks/whatsapp`;
+  }
+
   private normalizePhone(phone: string): string {
     const digits = (phone || "").replace(/\D/g, "");
     if (digits.startsWith("0") && digits.length === 10) {
@@ -39,20 +91,517 @@ export class WhatsappService {
     return digits;
   }
 
-  /**
-   * Split a long or multi-part reply into 2-3 clean, well-structured WhatsApp message bubbles
-   * so the customer NEVER sees a cramped wall of text or WhatsApp's "Read more..." truncation!
-   */
+  // ==========================================================
+  // 1. MULTI-TENANT BYOK CONFIGURATION, ENCRYPTION & TEST API
+  // ==========================================================
+
+  async getTenantConfig(tenantId: string) {
+    if (!tenantId) {
+      throw new BadRequestException("Active tenant workspace is required");
+    }
+
+    const [tenant, config] = await Promise.all([
+      this.prisma.tenant.findUnique({ where: { id: tenantId } }),
+      this.prisma.tenantWhatsAppConfig.findUnique({ where: { tenantId } }),
+    ]);
+
+    if (!tenant) {
+      throw new NotFoundException("Tenant workspace not found");
+    }
+
+    let maskedToken: string | null = null;
+    if (config?.encryptedAccessToken) {
+      try {
+        maskedToken = maskSecret(decryptSecret(config.encryptedAccessToken));
+      } catch {
+        maskedToken = "••••••••••••";
+      }
+    }
+
+    const suggestedVerifyToken =
+      config?.webhookVerifyToken ||
+      `th_verify_${crypto
+        .createHash("sha256")
+        .update(`${tenantId}:${process.env.ENCRYPTION_SECRET || process.env.JWT_SECRET || "saas"}`)
+        .digest("hex")
+        .slice(0, 24)}`;
+
+    return {
+      success: true,
+      webhookCallbackUrl: this.getCentralWebhookUrl(),
+      globalVerifyTokenFallback: Boolean(process.env.WHATSAPP_VERIFY_TOKEN),
+      isConfigured: Boolean(config?.phoneNumberId && config?.encryptedAccessToken),
+      isConnected: Boolean(config?.isConnected),
+      tenant: {
+        id: tenant.id,
+        name: tenant.name,
+        slug: tenant.slug,
+      },
+      config: {
+        onboardingMode: config?.onboardingMode || "BYOK",
+        phoneNumberId: config?.phoneNumberId || "",
+        wabaId: config?.wabaId || "",
+        hasAccessToken: Boolean(config?.encryptedAccessToken),
+        maskedAccessToken: maskedToken,
+        webhookVerifyToken: suggestedVerifyToken,
+        displayPhoneNumber: config?.displayPhoneNumber || "",
+        verifiedBusinessName: config?.verifiedBusinessName || "",
+        qualityRating: config?.qualityRating || null,
+        adminAlertPhone: config?.adminAlertPhone || tenant.phone || "",
+        isAiAutoReplyEnabled: config ? config.isAiAutoReplyEnabled : true,
+        aiSystemInstructions: tenant.aiSystemInstructions || "",
+        lastVerifiedAt: config?.lastVerifiedAt || null,
+        lastWebhookAt: config?.lastWebhookAt || null,
+      },
+      quota: {
+        planName: "Enterprise BYOK",
+        subscriptionStatus: tenant.status || "ACTIVE",
+        aiMessagesUsed: 0,
+        maxAiMessages: -1,
+        remainingAiMessages: -1,
+        isUnlimited: true,
+        usageCycleResetAt: null,
+      },
+    };
+  }
+
+  async saveTenantConfig(tenantId: string, dto: SaveWhatsAppConfigDto) {
+    if (!tenantId) {
+      throw new BadRequestException("Active tenant workspace is required");
+    }
+
+    const phoneNumberId = String(dto.phoneNumberId || "").trim();
+    if (!phoneNumberId) {
+      throw new BadRequestException("Meta Phone Number ID is required");
+    }
+
+    const conflicting = await this.prisma.tenantWhatsAppConfig.findUnique({
+      where: { phoneNumberId },
+    });
+    if (conflicting && conflicting.tenantId !== tenantId) {
+      throw new ConflictException(
+        "This Meta WhatsApp Phone Number ID is already connected to another workspace."
+      );
+    }
+
+    const existing = await this.prisma.tenantWhatsAppConfig.findUnique({
+      where: { tenantId },
+    });
+
+    const rawToken = dto.accessToken ? String(dto.accessToken).trim() : "";
+    if (!rawToken && !existing?.encryptedAccessToken) {
+      throw new BadRequestException(
+        "Permanent Meta Cloud API Access Token is required for initial setup."
+      );
+    }
+
+    const encryptedAccessToken = rawToken
+      ? encryptSecret(rawToken)
+      : existing!.encryptedAccessToken;
+
+    const verifyToken =
+      (dto.webhookVerifyToken && dto.webhookVerifyToken.trim()) ||
+      existing?.webhookVerifyToken ||
+      `th_verify_${crypto
+        .createHash("sha256")
+        .update(`${tenantId}:${process.env.ENCRYPTION_SECRET || process.env.JWT_SECRET || "saas"}`)
+        .digest("hex")
+        .slice(0, 24)}`;
+
+    await this.prisma.tenantWhatsAppConfig.upsert({
+      where: { tenantId },
+      create: {
+        tenantId,
+        onboardingMode: "BYOK",
+        phoneNumberId,
+        wabaId: dto.wabaId?.trim() || null,
+        encryptedAccessToken,
+        webhookVerifyToken: verifyToken,
+        displayPhoneNumber: dto.displayPhoneNumber?.trim() || null,
+        verifiedBusinessName: dto.verifiedBusinessName?.trim() || null,
+        adminAlertPhone: dto.adminAlertPhone?.trim() || null,
+        isAiAutoReplyEnabled:
+          dto.isAiAutoReplyEnabled !== undefined ? Boolean(dto.isAiAutoReplyEnabled) : true,
+        isConnected: existing?.isConnected ?? false,
+      },
+      update: {
+        phoneNumberId,
+        ...(dto.wabaId !== undefined ? { wabaId: dto.wabaId?.trim() || null } : {}),
+        encryptedAccessToken,
+        webhookVerifyToken: verifyToken,
+        ...(dto.displayPhoneNumber !== undefined
+          ? { displayPhoneNumber: dto.displayPhoneNumber?.trim() || null }
+          : {}),
+        ...(dto.verifiedBusinessName !== undefined
+          ? { verifiedBusinessName: dto.verifiedBusinessName?.trim() || null }
+          : {}),
+        ...(dto.adminAlertPhone !== undefined
+          ? { adminAlertPhone: dto.adminAlertPhone?.trim() || null }
+          : {}),
+        ...(dto.isAiAutoReplyEnabled !== undefined
+          ? { isAiAutoReplyEnabled: Boolean(dto.isAiAutoReplyEnabled) }
+          : {}),
+      },
+    });
+
+    if (dto.aiSystemInstructions !== undefined) {
+      await this.prisma.tenant.update({
+        where: { id: tenantId },
+        data: { aiSystemInstructions: dto.aiSystemInstructions?.trim() || null },
+      });
+    }
+
+    await Promise.all([
+      this.redis.del(`wa:creds:${tenantId}`),
+      this.redis.del(`wa:route:phone:${phoneNumberId}`),
+      ...(existing?.phoneNumberId && existing.phoneNumberId !== phoneNumberId
+        ? [this.redis.del(`wa:route:phone:${existing.phoneNumberId}`)]
+        : []),
+    ]);
+
+    if (dto.verifyNow) {
+      const verifyResult = await this.testTenantConnection(tenantId, {
+        graphBaseUrl: dto.graphBaseUrl,
+      });
+      return {
+        ...(await this.getTenantConfig(tenantId)),
+        verification: verifyResult,
+      };
+    }
+
+    return {
+      ...(await this.getTenantConfig(tenantId)),
+      message: "WhatsApp Cloud API credentials encrypted (AES-256-GCM) and saved successfully.",
+    };
+  }
+
+  async testTenantConnection(
+    tenantId: string,
+    options?: { graphBaseUrl?: string; sendTestTo?: string }
+  ) {
+    const config = await this.prisma.tenantWhatsAppConfig.findUnique({
+      where: { tenantId },
+    });
+    if (!config || !config.phoneNumberId || !config.encryptedAccessToken) {
+      throw new BadRequestException(
+        "Please save your Phone Number ID and Permanent Access Token before testing."
+      );
+    }
+
+    let plainToken = "";
+    try {
+      plainToken = decryptSecret(config.encryptedAccessToken);
+    } catch {
+      throw new BadRequestException(
+        "Stored Access Token could not be decrypted. Please re-enter your Permanent Access Token."
+      );
+    }
+
+    const baseUrl = (options?.graphBaseUrl || this.defaultGraphBaseUrl).replace(/\/$/, "");
+    const url = `${baseUrl}/${this.defaultApiVersion}/${encodeURIComponent(
+      config.phoneNumberId
+    )}?fields=display_phone_number,verified_name,quality_rating,code_verification_status`;
+
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${plainToken}` },
+        signal: AbortSignal.timeout(8000),
+      });
+    } catch (err: any) {
+      await this.prisma.tenantWhatsAppConfig.update({
+        where: { tenantId },
+        data: { isConnected: false },
+      });
+      throw new BadRequestException(
+        `Unable to reach Meta Graph API (${baseUrl}): ${err.message}`
+      );
+    }
+
+    const data: any = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      await this.prisma.tenantWhatsAppConfig.update({
+        where: { tenantId },
+        data: { isConnected: false },
+      });
+      await this.redis.del(`wa:creds:${tenantId}`);
+      const metaErr =
+        data?.error?.message ||
+        data?.message ||
+        `Meta Graph API rejected credentials (HTTP ${res.status})`;
+      throw new BadRequestException(metaErr);
+    }
+
+    const updated = await this.prisma.tenantWhatsAppConfig.update({
+      where: { tenantId },
+      data: {
+        isConnected: true,
+        lastVerifiedAt: new Date(),
+        displayPhoneNumber:
+          data.display_phone_number || config.displayPhoneNumber || null,
+        verifiedBusinessName:
+          data.verified_name || config.verifiedBusinessName || null,
+        qualityRating: data.quality_rating || config.qualityRating || "GREEN",
+      },
+    });
+
+    await Promise.all([
+      this.redis.del(`wa:creds:${tenantId}`),
+      this.redis.del(`wa:route:phone:${updated.phoneNumberId}`),
+    ]);
+
+    let testMessageResult: any = null;
+    if (options?.sendTestTo) {
+      testMessageResult = await this.sendMessage(
+        options.sendTestTo,
+        `✅ WhatsApp Cloud API connected successfully for *${
+          updated.verifiedBusinessName || "your workspace"
+        }*!`,
+        tenantId,
+        baseUrl
+      );
+    }
+
+    return {
+      success: true,
+      isConnected: true,
+      displayPhoneNumber: updated.displayPhoneNumber,
+      verifiedBusinessName: updated.verifiedBusinessName,
+      qualityRating: updated.qualityRating,
+      lastVerifiedAt: updated.lastVerifiedAt,
+      testMessageResult,
+    };
+  }
+
+  async toggleAiSettings(
+    tenantId: string,
+    dto: {
+      isAiAutoReplyEnabled?: boolean;
+      aiSystemInstructions?: string;
+      adminAlertPhone?: string;
+    }
+  ) {
+    if (!tenantId) throw new BadRequestException("Tenant context required");
+
+    const existing = await this.prisma.tenantWhatsAppConfig.findUnique({
+      where: { tenantId },
+    });
+
+    if (existing) {
+      await this.prisma.tenantWhatsAppConfig.update({
+        where: { tenantId },
+        data: {
+          ...(dto.isAiAutoReplyEnabled !== undefined
+            ? { isAiAutoReplyEnabled: Boolean(dto.isAiAutoReplyEnabled) }
+            : {}),
+          ...(dto.adminAlertPhone !== undefined
+            ? { adminAlertPhone: dto.adminAlertPhone?.trim() || null }
+            : {}),
+        },
+      });
+    }
+
+    if (dto.aiSystemInstructions !== undefined) {
+      await this.prisma.tenant.update({
+        where: { id: tenantId },
+        data: { aiSystemInstructions: dto.aiSystemInstructions?.trim() || null },
+      });
+    }
+
+    await this.redis.del(`wa:creds:${tenantId}`);
+    return this.getTenantConfig(tenantId);
+  }
+
+  async disconnectTenantConfig(tenantId: string) {
+    const existing = await this.prisma.tenantWhatsAppConfig.findUnique({
+      where: { tenantId },
+    });
+
+    if (existing) {
+      await this.prisma.tenantWhatsAppConfig.delete({ where: { tenantId } });
+      await Promise.all([
+        this.redis.del(`wa:creds:${tenantId}`),
+        this.redis.del(`wa:route:phone:${existing.phoneNumberId}`),
+      ]);
+    }
+
+    return {
+      success: true,
+      message: "WhatsApp Cloud API credentials disconnected from workspace.",
+    };
+  }
+
+  // ==========================================================
+  // 2. DYNAMIC WEBHOOK CHALLENGE & TENANT ROUTER
+  // ==========================================================
+
+  async verifyWebhookChallenge(mode: string, verifyToken: string): Promise<boolean> {
+    if (mode !== "subscribe" || !verifyToken) return false;
+
+    const globalToken =
+      process.env.WHATSAPP_VERIFY_TOKEN ||
+      "d1719eb054dc6b7b6ee5214e15dbeebc565a5f3861606c8f619423d0998fbdfa";
+
+    if (verifyToken === globalToken) {
+      return true;
+    }
+
+    const matchedTenantConfig = await this.prisma.tenantWhatsAppConfig.findFirst({
+      where: { webhookVerifyToken: verifyToken },
+      select: { id: true },
+    });
+
+    return Boolean(matchedTenantConfig);
+  }
+
+  async resolveTenantIdFromWebhook(
+    phoneNumberId?: string | null,
+    wabaId?: string | null
+  ): Promise<string | null> {
+    const cleanPhoneId = (phoneNumberId || "").trim();
+
+    if (cleanPhoneId) {
+      const cachedTenantId = await this.redis.get(`wa:route:phone:${cleanPhoneId}`);
+      if (cachedTenantId) {
+        return cachedTenantId === "__NONE__" ? null : cachedTenantId;
+      }
+
+      const cfg = await this.prisma.tenantWhatsAppConfig.findUnique({
+        where: { phoneNumberId: cleanPhoneId },
+        select: { tenantId: true },
+      });
+
+      if (cfg?.tenantId) {
+        await this.redis.set(`wa:route:phone:${cleanPhoneId}`, cfg.tenantId, 300);
+        return cfg.tenantId;
+      }
+    }
+
+    const cleanWabaId = (wabaId || "").trim();
+    if (cleanWabaId) {
+      const cfgByWaba = await this.prisma.tenantWhatsAppConfig.findFirst({
+        where: { wabaId: cleanWabaId },
+        select: { tenantId: true },
+      });
+      if (cfgByWaba?.tenantId) {
+        return cfgByWaba.tenantId;
+      }
+    }
+
+    // Legacy fallback for default TrueHive Phone Number ID
+    const envPhoneId = (process.env.WHATSAPP_PHONE_NUMBER_ID || "").trim();
+    if (cleanPhoneId && envPhoneId && cleanPhoneId === envPhoneId) {
+      const thTenant = await this.prisma.tenant.findFirst({
+        where: { slug: "truehive" },
+        select: { id: true },
+      });
+      if (thTenant?.id) {
+        await this.redis.set(`wa:route:phone:${cleanPhoneId}`, thTenant.id, 300);
+        return thTenant.id;
+      }
+    }
+
+    return null;
+  }
+
+  async resolveTenantCredentials(
+    explicitTenantId?: string | null,
+    overrideGraphBaseUrl?: string
+  ): Promise<ResolvedTenantWaCredentials> {
+    const tenantId = explicitTenantId || TenantContext.getTenantId();
+    const graphBaseUrl = (overrideGraphBaseUrl || this.defaultGraphBaseUrl).replace(/\/$/, "");
+
+    if (!tenantId) {
+      return {
+        tenantId: null,
+        tenantSlug: "truehive",
+        tenantName: "TrueHive Wellness",
+        phoneNumberId: process.env.WHATSAPP_PHONE_NUMBER_ID || "",
+        accessToken: process.env.WHATSAPP_ACCESS_TOKEN || "",
+        adminAlertPhone: process.env.WHATSAPP_ADMIN_PHONE || "0765731249",
+        isAiAutoReplyEnabled: true,
+        isConfigured: Boolean(
+          process.env.WHATSAPP_PHONE_NUMBER_ID && process.env.WHATSAPP_ACCESS_TOKEN
+        ),
+        graphBaseUrl,
+      };
+    }
+
+    const cacheKey = `wa:creds:${tenantId}`;
+    const cachedJson = await this.redis.get(cacheKey);
+    if (cachedJson) {
+      try {
+        const parsed = JSON.parse(cachedJson);
+        return { ...parsed, graphBaseUrl };
+      } catch {}
+    }
+
+    const tenant = await this.prisma.tenant.findUnique({
+      where: { id: tenantId },
+      include: { whatsappConfig: true },
+    });
+
+    if (tenant?.whatsappConfig?.phoneNumberId && tenant.whatsappConfig.encryptedAccessToken) {
+      let decrypted = "";
+      try {
+        decrypted = decryptSecret(tenant.whatsappConfig.encryptedAccessToken);
+      } catch (e: any) {
+        this.logger.error(`Failed to decrypt WhatsApp token for tenant ${tenantId}: ${e.message}`);
+      }
+
+      const resolved: ResolvedTenantWaCredentials = {
+        tenantId,
+        tenantSlug: tenant.slug,
+        tenantName: tenant.name,
+        phoneNumberId: tenant.whatsappConfig.phoneNumberId,
+        accessToken: decrypted,
+        adminAlertPhone:
+          tenant.whatsappConfig.adminAlertPhone || tenant.phone || "",
+        isAiAutoReplyEnabled: tenant.whatsappConfig.isAiAutoReplyEnabled,
+        isConfigured: Boolean(decrypted && tenant.whatsappConfig.phoneNumberId),
+        graphBaseUrl,
+      };
+
+      await this.redis.set(cacheKey, JSON.stringify(resolved), 120);
+      return resolved;
+    }
+
+    // Fallback to env credentials ONLY for the seeded "truehive" workspace
+    const isTrueHive = tenant?.slug === "truehive";
+    const fallback: ResolvedTenantWaCredentials = {
+      tenantId,
+      tenantSlug: tenant?.slug || "",
+      tenantName: tenant?.name || "Workspace",
+      phoneNumberId: isTrueHive ? process.env.WHATSAPP_PHONE_NUMBER_ID || "" : "",
+      accessToken: isTrueHive ? process.env.WHATSAPP_ACCESS_TOKEN || "" : "",
+      adminAlertPhone:
+        tenant?.phone || (isTrueHive ? process.env.WHATSAPP_ADMIN_PHONE || "0765731249" : ""),
+      isAiAutoReplyEnabled: true,
+      isConfigured: Boolean(
+        isTrueHive &&
+          process.env.WHATSAPP_PHONE_NUMBER_ID &&
+          process.env.WHATSAPP_ACCESS_TOKEN
+      ),
+      graphBaseUrl,
+    };
+
+    await this.redis.set(cacheKey, JSON.stringify(fallback), 60);
+    return fallback;
+  }
+
+  // ==========================================================
+  // 3. TENANT-SCOPED OUTBOUND WHATSAPP MESSAGING
+  // ==========================================================
+
   private splitIntoCleanBubbles(rawText: string): string[] {
     if (!rawText) return [];
 
-    // 1. Format dense inline bullets so each bullet starts cleanly on its own line
     const normalized = rawText
       .replace(/\r\n/g, "\n")
       .replace(/([^\n])\s*•\s+/g, "$1\n• ")
       .trim();
 
-    // 2. If the AI explicitly used ---BUBBLE--- delimiter, split by it first
     if (/---+\s*BUBBLE\s*---+/i.test(normalized)) {
       const explicitChunks = normalized
         .split(/---+\s*BUBBLE\s*---+/i)
@@ -63,19 +612,19 @@ export class WhatsappService {
       }
     }
 
-    // 3. Do not split official order confirmation receipts (they have box dividers ━━━)
     if (normalized.includes("━━━━━━")) {
       return [normalized];
     }
 
-    // 4. Automatic Smart Splitter if the reply is long (> 480 chars or > 9 lines)
     const lines = normalized.split("\n");
     if (normalized.length <= 480 && lines.length <= 9) {
       return [normalized];
     }
 
-    // Group paragraphs into 2 or 3 balanced bubbles (~380-460 chars per bubble)
-    const paragraphs = normalized.split(/\n{2,}/).map((p) => p.trim()).filter(Boolean);
+    const paragraphs = normalized
+      .split(/\n{2,}/)
+      .map((p) => p.trim())
+      .filter(Boolean);
 
     if (paragraphs.length >= 2) {
       const bubbles: string[] = [];
@@ -85,7 +634,7 @@ export class WhatsappService {
           current = para;
         } else if (
           current.length + para.length + 2 <= 440 &&
-          (current.split("\n").length + para.split("\n").length) <= 8
+          current.split("\n").length + para.split("\n").length <= 8
         ) {
           current = `${current}\n\n${para}`;
         } else {
@@ -95,14 +644,12 @@ export class WhatsappService {
       }
       if (current) bubbles.push(current);
 
-      // Cap at 3 bubbles max by merging any trailing small chunks into the 3rd bubble
       if (bubbles.length > 3) {
         return [bubbles[0], bubbles[1], bubbles.slice(2).join("\n\n")];
       }
       return bubbles;
     }
 
-    // Fallback: if it was a single giant paragraph with many single-newline lines, split lines into 2-3 chunks
     const chunkSize = Math.ceil(lines.length / (lines.length > 14 ? 3 : 2));
     const lineBubbles: string[] = [];
     for (let i = 0; i < lines.length; i += chunkSize) {
@@ -112,22 +659,32 @@ export class WhatsappService {
     return lineBubbles.slice(0, 3);
   }
 
-  /**
-   * Send WhatsApp Image Message via Meta Cloud API (e.g. Official Product Image with Caption)
-   */
   async sendImageMessage(
     toPhone: string,
     imageUrl: string,
-    caption?: string
+    caption?: string,
+    explicitTenantId?: string | null,
+    overrideGraphBaseUrl?: string
   ): Promise<{ success: boolean; waMessageId: string }> {
+    const creds = await this.resolveTenantCredentials(
+      explicitTenantId,
+      overrideGraphBaseUrl
+    );
+    if (!creds.isConfigured) {
+      return {
+        success: false,
+        waMessageId: `sim-img-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      };
+    }
+
     const cleanPhone = this.normalizePhone(toPhone);
-    const url = `https://graph.facebook.com/${this.apiVersion}/${this.phoneNumberId}/messages`;
+    const url = `${creds.graphBaseUrl}/${this.defaultApiVersion}/${creds.phoneNumberId}/messages`;
 
     try {
       const res = await fetch(url, {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${this.accessToken}`,
+          Authorization: `Bearer ${creds.accessToken}`,
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
@@ -140,36 +697,58 @@ export class WhatsappService {
             ...(caption ? { caption: caption.slice(0, 1000) } : {}),
           },
         }),
+        signal: AbortSignal.timeout(8000),
       });
 
-      const data = await res.json();
+      const data: any = await res.json().catch(() => ({}));
       if (!res.ok) {
         this.logger.error(
-          `Meta Image Send Error (${res.status}) to ${cleanPhone}: ${JSON.stringify(data)}`
+          `Meta Image Send Error (${res.status}) [Tenant ${creds.tenantId}]: ${JSON.stringify(data)}`
         );
-        return { success: false, waMessageId: `mock-img-${Date.now()}` };
+        return {
+          success: false,
+          waMessageId: `mock-img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        };
       }
 
-      const waMessageId = data.messages?.[0]?.id || `wamid.img.${Date.now()}`;
+      const waMessageId =
+        data.messages?.[0]?.id ||
+        `wamid.img.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`;
       return { success: true, waMessageId };
     } catch (err: any) {
       this.logger.error(`Failed to send WhatsApp image message: ${err.message}`);
-      return { success: false, waMessageId: `mock-img-err-${Date.now()}` };
+      return {
+        success: false,
+        waMessageId: `mock-img-err-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      };
     }
   }
 
-  /**
-   * Send WhatsApp Message via Meta Cloud API
-   */
-  async sendMessage(toPhone: string, text: string): Promise<{ success: boolean; waMessageId: string }> {
+  async sendMessage(
+    toPhone: string,
+    text: string,
+    explicitTenantId?: string | null,
+    overrideGraphBaseUrl?: string
+  ): Promise<{ success: boolean; waMessageId: string }> {
+    const creds = await this.resolveTenantCredentials(
+      explicitTenantId,
+      overrideGraphBaseUrl
+    );
+    if (!creds.isConfigured) {
+      return {
+        success: false,
+        waMessageId: `sim-msg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      };
+    }
+
     const cleanPhone = this.normalizePhone(toPhone);
-    const url = `https://graph.facebook.com/${this.apiVersion}/${this.phoneNumberId}/messages`;
+    const url = `${creds.graphBaseUrl}/${this.defaultApiVersion}/${creds.phoneNumberId}/messages`;
 
     try {
       const res = await fetch(url, {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${this.accessToken}`,
+          Authorization: `Bearer ${creds.accessToken}`,
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
@@ -179,39 +758,54 @@ export class WhatsappService {
           type: "text",
           text: { body: text },
         }),
+        signal: AbortSignal.timeout(8000),
       });
 
-      const data = await res.json();
+      const data: any = await res.json().catch(() => ({}));
       if (!res.ok) {
-        this.logger.error(`Meta Send Error (${res.status}) to ${cleanPhone}: ${JSON.stringify(data)}`);
-        return { success: false, waMessageId: `mock-${Date.now()}` };
+        this.logger.error(
+          `Meta Send Error (${res.status}) [Tenant ${creds.tenantId}]: ${JSON.stringify(data)}`
+        );
+        return {
+          success: false,
+          waMessageId: `mock-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        };
       }
 
-      const waMessageId = data.messages?.[0]?.id || `wamid.${Date.now()}`;
+      const waMessageId =
+        data.messages?.[0]?.id ||
+        `wamid.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`;
       return { success: true, waMessageId };
     } catch (err: any) {
       this.logger.error(`Failed to send WhatsApp message: ${err.message}`);
-      return { success: false, waMessageId: `mock-err-${Date.now()}` };
+      return {
+        success: false,
+        waMessageId: `mock-err-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      };
     }
   }
 
-  /**
-   * Send Admin WhatsApp Alert to 0765731249 (94765731249).
-   * Handles both active 24h window (detailed text message) AND expired 24h window (approved template fallback).
-   */
   async sendAdminAlert(
     detailedText: string,
     summaryCustomer = "Customer",
-    summaryAction = "New Order / Bank Transfer"
+    summaryAction = "New Order / Bank Transfer",
+    explicitTenantId?: string | null,
+    overrideGraphBaseUrl?: string
   ): Promise<void> {
-    const adminPhone = this.normalizePhone(process.env.WHATSAPP_ADMIN_PHONE || "0765731249");
+    const creds = await this.resolveTenantCredentials(
+      explicitTenantId,
+      overrideGraphBaseUrl
+    );
+    if (!creds.isConfigured || !creds.adminAlertPhone) return;
+
+    const adminPhone = this.normalizePhone(creds.adminAlertPhone);
     if (!adminPhone) return;
 
-    const url = `https://graph.facebook.com/${this.apiVersion}/${this.phoneNumberId}/messages`;
+    const url = `${creds.graphBaseUrl}/${this.defaultApiVersion}/${creds.phoneNumberId}/messages`;
 
     let hasActive24hWindow = false;
     try {
-      const adminRoom = await this.prisma.chatRoom.findUnique({
+      const adminRoom = await this.prisma.chatRoom.findFirst({
         where: { whatsappPhone: adminPhone },
       });
       if (adminRoom) {
@@ -228,14 +822,19 @@ export class WhatsappService {
       }
     } catch {}
 
-    await this.sendMessage(adminPhone, detailedText);
+    await this.sendMessage(
+      adminPhone,
+      detailedText,
+      creds.tenantId,
+      overrideGraphBaseUrl
+    );
 
-    if (!hasActive24hWindow) {
+    if (!hasActive24hWindow && creds.tenantSlug === "truehive") {
       try {
         const tplRes = await fetch(url, {
           method: "POST",
           headers: {
-            Authorization: `Bearer ${this.accessToken}`,
+            Authorization: `Bearer ${creds.accessToken}`,
             "Content-Type": "application/json",
           },
           body: JSON.stringify({
@@ -256,13 +855,14 @@ export class WhatsappService {
               ],
             },
           }),
+          signal: AbortSignal.timeout(6000),
         });
 
         if (!tplRes.ok) {
           await fetch(url, {
             method: "POST",
             headers: {
-              Authorization: `Bearer ${this.accessToken}`,
+              Authorization: `Bearer ${creds.accessToken}`,
               "Content-Type": "application/json",
             },
             body: JSON.stringify({
@@ -274,6 +874,7 @@ export class WhatsappService {
                 language: { code: "en_US" },
               },
             }),
+            signal: AbortSignal.timeout(6000),
           });
         }
       } catch (e: any) {
@@ -282,12 +883,28 @@ export class WhatsappService {
     }
   }
 
-  /**
-   * Mark incoming WhatsApp message as READ (Blue Ticks) & Trigger Typing Indicator
-   */
-  async markAsRead(waMessageId: string, showTyping = true): Promise<boolean> {
-    if (!waMessageId || waMessageId.startsWith("mock-")) return false;
-    const url = `https://graph.facebook.com/${this.apiVersion}/${this.phoneNumberId}/messages`;
+  async markAsRead(
+    waMessageId: string,
+    showTyping = true,
+    explicitTenantId?: string | null,
+    overrideGraphBaseUrl?: string
+  ): Promise<boolean> {
+    if (
+      !waMessageId ||
+      waMessageId.startsWith("mock-") ||
+      waMessageId.startsWith("wamid.sim-") ||
+      waMessageId.startsWith("sim-")
+    ) {
+      return false;
+    }
+
+    const creds = await this.resolveTenantCredentials(
+      explicitTenantId,
+      overrideGraphBaseUrl
+    );
+    if (!creds.isConfigured) return false;
+
+    const url = `${creds.graphBaseUrl}/${this.defaultApiVersion}/${creds.phoneNumberId}/messages`;
 
     try {
       const payload: Record<string, any> = {
@@ -302,17 +919,18 @@ export class WhatsappService {
       const res = await fetch(url, {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${this.accessToken}`,
+          Authorization: `Bearer ${creds.accessToken}`,
           "Content-Type": "application/json",
         },
         body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(5000),
       });
 
       if (!res.ok && showTyping) {
         const fallbackRes = await fetch(url, {
           method: "POST",
           headers: {
-            Authorization: `Bearer ${this.accessToken}`,
+            Authorization: `Bearer ${creds.accessToken}`,
             "Content-Type": "application/json",
           },
           body: JSON.stringify({
@@ -320,6 +938,7 @@ export class WhatsappService {
             status: "read",
             message_id: waMessageId,
           }),
+          signal: AbortSignal.timeout(5000),
         });
         return fallbackRes.ok;
       }
@@ -330,26 +949,34 @@ export class WhatsappService {
     }
   }
 
-  /**
-   * Download Inbound WhatsApp Media (Image or Voice Audio) as Base64 + Data URL
-   */
   private async fetchWhatsAppMediaBinary(
-    mediaId: string
+    mediaId: string,
+    explicitTenantId?: string | null,
+    overrideGraphBaseUrl?: string
   ): Promise<{ base64: string; mimeType: string; dataUrl: string } | null> {
-    if (!mediaId || !this.accessToken) return null;
+    if (!mediaId) return null;
+    const creds = await this.resolveTenantCredentials(
+      explicitTenantId,
+      overrideGraphBaseUrl
+    );
+    if (!creds.isConfigured) return null;
+
     try {
-      const metaRes = await fetch(`https://graph.facebook.com/${this.apiVersion}/${mediaId}`, {
-        headers: { Authorization: `Bearer ${this.accessToken}` },
-        signal: AbortSignal.timeout(3500),
-      });
+      const metaRes = await fetch(
+        `${creds.graphBaseUrl}/${this.defaultApiVersion}/${mediaId}`,
+        {
+          headers: { Authorization: `Bearer ${creds.accessToken}` },
+          signal: AbortSignal.timeout(3500),
+        }
+      );
       if (!metaRes.ok) return null;
-      const metaData = await metaRes.json();
+      const metaData: any = await metaRes.json();
       const mediaUrl = metaData?.url;
       const mimeType = metaData?.mime_type || "application/octet-stream";
       if (!mediaUrl) return null;
 
       const binRes = await fetch(mediaUrl, {
-        headers: { Authorization: `Bearer ${this.accessToken}` },
+        headers: { Authorization: `Bearer ${creds.accessToken}` },
         signal: AbortSignal.timeout(4500),
       });
       if (!binRes.ok) return null;
@@ -367,189 +994,242 @@ export class WhatsappService {
     }
   }
 
-  /**
-   * Download Inbound WhatsApp Media (e.g. Bank Transfer Slip Image) as Base64 Data URL for CRM Display
-   */
-  private async fetchWhatsAppMediaDataUrl(mediaId: string): Promise<string | null> {
-    const res = await this.fetchWhatsAppMediaBinary(mediaId);
-    return res ? res.dataUrl : null;
-  }
+  // ==========================================================
+  // 4. MULTI-TENANT INBOUND MESSAGE ORCHESTRATOR
+  // ==========================================================
 
-  /**
-   * Ultra-Fast Inbound Message Processor
-   * Runs Meta Read/Typing, DB Persistence, and Gemini AI Generation in parallel for ~1s end-to-end replies!
-   */
   async processInboundMessage(params: {
+    tenantId?: string | null;
+    phoneNumberId?: string | null;
+    wabaId?: string | null;
     customerPhone: string;
     customerName: string;
     messageText: string;
     waMessageId: string;
     messageType?: "TEXT" | "AUDIO" | "IMAGE";
     mediaId?: string;
+    graphBaseUrl?: string;
   }) {
-    const {
-      customerPhone,
-      customerName,
-      messageText,
-      waMessageId,
-      messageType = "TEXT",
-      mediaId = "",
-    } = params;
+    const resolvedTenantId =
+      params.tenantId ||
+      TenantContext.getTenantId() ||
+      (await this.resolveTenantIdFromWebhook(params.phoneNumberId, params.wabaId));
 
-    // 1. Fire Read Receipt + Typing Indicator immediately (non-blocking so we save ~350ms!)
-    this.markAsRead(waMessageId, true).catch(() => {});
-
-    // 2. Fast Idempotency Check
-    const isFirstTime = await this.redis.markWebhookProcessed(waMessageId);
-    if (!isFirstTime) {
-      this.logger.log(`Duplicate webhook ignored: ${waMessageId}`);
-      return { status: "duplicate_ignored" };
-    }
-
-    let combinedText = messageText;
-
-    // SPECIAL RULE: If Customer Uploads an Image / Bank Transfer Slip -> DO NOT auto-approve!
-    if (messageType === "IMAGE") {
-      const [dataUrl, existingCustomer, existingRoom] = await Promise.all([
-        mediaId ? this.fetchWhatsAppMediaDataUrl(mediaId) : Promise.resolve(null),
-        this.prisma.customer.findUnique({ where: { phone: customerPhone } }),
-        this.prisma.chatRoom.findUnique({
-          where: { whatsappPhone: customerPhone },
-          include: {
-            messages: {
-              where: { direction: "INBOUND", messageType: "TEXT" },
-              orderBy: { createdAt: "desc" },
-              take: 1,
-            },
-          },
-        }),
-      ]);
-
-      if (dataUrl) {
-        const caption =
-          combinedText && !combinedText.startsWith("[")
-            ? combinedText
-            : "Bank Transfer Slip / Image Attachment (Awaiting Staff Verification)";
-        combinedText = `📎 [IMAGE: Payment_Slip.jpg]\n${dataUrl}\n${caption}`;
-      }
-
-      const prevText = existingRoom?.messages?.[0]?.content || "";
-      const isSinhalaOrSinglish =
-        /[\u0D80-\u0DFF]/.test(prevText) ||
-        /\b(kiyada|monada|kohomada|ganna|one|eka|mata|ewanna)\b/i.test(prevText);
-
-      const slipHoldReply = isSinhalaOrSinglish
-        ? `ස්තූතියි ${customerName}! ඔබ එවූ බැංකු ගෙවීම් රිසිට්පත / ඡායාරූපය අප වෙත ලැබුණා. ⏳\n\nබැංකු තැන්පතු (Bank Transfer) ස්වයංක්‍රීයව අනුමත නොවන අතර, අපගේ කාර්ය මණ්ඩලයේ නිලධාරියෙකු විසින් එය පරීක්ෂා කර අනුමත කිරීමෙන් පසුව පමණක් ඔබගේ ඇණවුම තහවුරු කරනු ලැබේ. අපගේ නිලධාරියෙකු දැන් එය පරීක්ෂා කර ඉක්මනින්ම ඔබට දැනුම් දෙනු ඇත!`
-        : `Thank you ${customerName}! We have received your uploaded payment slip / image. ⏳\n\nPlease note that Bank Transfer payments are NOT automatically approved — one of our staff members will manually review and verify your payment slip before confirming your order. Our team has been notified and will update you shortly!`;
-
-      // Send reply to customer immediately while saving to DB in parallel
-      const sendHoldPromise = this.sendMessage(customerPhone, slipHoldReply);
-
-      const customer =
-        existingCustomer ||
-        (await this.prisma.customer.create({
-          data: { name: customerName, phone: customerPhone, whatsappId: customerPhone },
-        }));
-
-      const chatRoom = existingRoom
-        ? await this.prisma.chatRoom.update({
-            where: { id: existingRoom.id },
-            data: {
-              customerName,
-              unreadCount: { increment: 1 },
-              lastMessageText: slipHoldReply,
-              lastMessageAt: new Date(),
-            },
-          })
-        : await this.prisma.chatRoom.create({
-            data: {
-              customerId: customer.id,
-              whatsappPhone: customerPhone,
-              customerName,
-              isAiActive: true,
-              handoverStatus: "AI_ACTIVE",
-              unreadCount: 1,
-              lastMessageText: slipHoldReply,
-            },
-          });
-
-      const sendHoldRes = await sendHoldPromise;
-
-      await Promise.all([
-        this.prisma.chatMessage.create({
-          data: {
-            chatRoomId: chatRoom.id,
-            waMessageId,
-            direction: "INBOUND",
-            senderType: "CUSTOMER",
-            messageType,
-            content: combinedText,
-          },
-        }),
-        this.prisma.chatMessage.create({
-          data: {
-            chatRoomId: chatRoom.id,
-            waMessageId: sendHoldRes.waMessageId,
-            direction: "OUTBOUND",
-            senderType: "AI_BOT",
-            messageType: "TEXT",
-            content: slipHoldReply,
-            aiToolCalls: ["bank_transfer_manual_review_hold"],
-          },
-        }),
-        this.realtime.broadcastChat("message-sent", {
-          chatRoomId: chatRoom.id,
-          phone: customerPhone,
-          customerName,
-          message: slipHoldReply,
-          direction: "OUTBOUND",
-        }),
-        this.sendAdminAlert(
-          `🏦 *[TrueHive Bank Transfer Verification Required]*\nCustomer: ${customerName} (+${customerPhone})\nAction: Uploaded a Bank Transfer Slip / Image on WhatsApp.\nStatus: Awaiting Manual Staff Verification & Approval.\n👉 Please open TrueHive CRM Live Chat to inspect the slip and approve the order:\nhttps://main.d37dp08oxfbpii.amplifyapp.com/chats`,
-          `${customerName} (+${customerPhone})`,
-          "Bank Transfer Slip Uploaded (Awaiting Staff Approval)"
-        ),
-      ]);
-
+    if (!resolvedTenantId) {
+      this.logger.warn(
+        `Unmapped inbound WhatsApp webhook ignored (phoneNumberId=${params.phoneNumberId || "N/A"})`
+      );
       return {
-        success: true,
-        sentToWhatsApp: sendHoldRes.success,
-        waMessageId: sendHoldRes.waMessageId,
-        replyText: slipHoldReply,
-        tools: ["bank_transfer_manual_review_hold"],
+        success: false,
+        status: "unmapped_phone_number_id",
+        phoneNumberId: params.phoneNumberId || null,
       };
     }
 
-    // 3. PARALLEL EXECUTION FOR TEXT & VOICE (AUDIO) MESSAGES:
-    // If messageType === "AUDIO", download the voice note binary first so Gemini can listen & transcribe it!
-    let audioBinary: { base64: string; mimeType: string; dataUrl: string } | null = null;
-    if (messageType === "AUDIO" && mediaId) {
-      audioBinary = await this.fetchWhatsAppMediaBinary(mediaId);
-    }
+    return TenantContext.run({ tenantId: resolvedTenantId }, async () => {
+      const {
+        customerPhone,
+        customerName,
+        messageText,
+        waMessageId,
+        messageType = "TEXT",
+        mediaId = "",
+        graphBaseUrl,
+      } = params;
 
-    const aiTask = this.aiAgent.runAgenticLoop({
-      customerPhone,
-      customerName,
-      incomingMessage: combinedText,
-      messageType,
-      audioBase64: audioBinary?.base64,
-      audioMimeType: audioBinary?.mimeType,
-    });
+      // Update webhook heartbeat asynchronously
+      this.prisma.tenantWhatsAppConfig
+        .updateMany({
+          where: { tenantId: resolvedTenantId },
+          data: { lastWebhookAt: new Date() },
+        })
+        .catch(() => {});
 
-    const saveCustomerAndRoomTask = (async () => {
-      let customer = await this.prisma.customer.findUnique({ where: { phone: customerPhone } });
+      // 1. Fire Read Receipt + Typing Indicator immediately
+      this.markAsRead(waMessageId, true, resolvedTenantId, graphBaseUrl).catch(
+        () => {}
+      );
+
+      // 2. Tenant-safe Idempotency Check
+      const isFirstTime = await this.redis.markWebhookProcessed(
+        `${resolvedTenantId}:${waMessageId}`
+      );
+      if (!isFirstTime) {
+        return { status: "duplicate_ignored", tenantId: resolvedTenantId };
+      }
+
+      const [tenant, creds] = await Promise.all([
+        this.prisma.tenant.findUnique({ where: { id: resolvedTenantId } }),
+        this.resolveTenantCredentials(resolvedTenantId, graphBaseUrl),
+      ]);
+
+      let combinedText = messageText;
+
+      // SPECIAL RULE: Image / Bank Transfer Slip -> Hold for Staff Verification
+      if (messageType === "IMAGE") {
+        const [mediaBin, existingCustomer, existingRoom] = await Promise.all([
+          mediaId
+            ? this.fetchWhatsAppMediaBinary(mediaId, resolvedTenantId, graphBaseUrl)
+            : Promise.resolve(null),
+          this.prisma.customer.findFirst({ where: { phone: customerPhone } }),
+          this.prisma.chatRoom.findFirst({
+            where: { whatsappPhone: customerPhone },
+            include: {
+              messages: {
+                where: { direction: "INBOUND", messageType: "TEXT" },
+                orderBy: { createdAt: "desc" },
+                take: 1,
+              },
+            },
+          }),
+        ]);
+
+        if (mediaBin?.dataUrl) {
+          const caption =
+            combinedText && !combinedText.startsWith("[")
+              ? combinedText
+              : "Bank Transfer Slip / Image Attachment (Awaiting Staff Verification)";
+          combinedText = `📎 [IMAGE: Payment_Slip.jpg]\n${mediaBin.dataUrl}\n${caption}`;
+        }
+
+        const prevText = existingRoom?.messages?.[0]?.content || "";
+        const isSinhalaOrSinglish =
+          /[\u0D80-\u0DFF]/.test(prevText) ||
+          /\b(kiyada|monada|kohomada|ganna|one|eka|mata|ewanna)\b/i.test(prevText);
+
+        const slipHoldReply = isSinhalaOrSinglish
+          ? `ස්තූතියි ${customerName}! ඔබ එවූ රිසිට්පත / ඡායාරූපය *${creds.tenantName}* වෙත ලැබුණා. ⏳\n\nබැංකු තැන්පතු (Bank Transfer) ස්වයංක්‍රීයව අනුමත නොවන අතර, අපගේ කාර්ය මණ්ඩලයේ නිලධාරියෙකු එය පරීක්ෂා කර ඉක්මනින්ම ඔබට දැනුම් දෙනු ඇත!`
+          : `Thank you ${customerName}! *${creds.tenantName}* has received your uploaded slip / image. ⏳\n\nBank Transfer payments are manually verified by our team before confirming your order. A staff member will update you shortly!`;
+
+        const sendHoldPromise = this.sendMessage(
+          customerPhone,
+          slipHoldReply,
+          resolvedTenantId,
+          graphBaseUrl
+        );
+
+        const customer =
+          existingCustomer ||
+          (await this.prisma.customer.create({
+            data: {
+              tenantId: resolvedTenantId,
+              name: customerName,
+              phone: customerPhone,
+              whatsappId: customerPhone,
+            },
+          }));
+
+        const chatRoom = existingRoom
+          ? await this.prisma.chatRoom.update({
+              where: { id: existingRoom.id },
+              data: {
+                customerName,
+                unreadCount: { increment: 1 },
+                lastMessageText: slipHoldReply,
+                lastMessageAt: new Date(),
+              },
+            })
+          : await this.prisma.chatRoom.create({
+              data: {
+                tenantId: resolvedTenantId,
+                customerId: customer.id,
+                whatsappPhone: customerPhone,
+                customerName,
+                isAiActive: true,
+                handoverStatus: "AI_ACTIVE",
+                unreadCount: 1,
+                lastMessageText: slipHoldReply,
+              },
+            });
+
+        const sendHoldRes = await sendHoldPromise;
+
+        await Promise.all([
+          this.prisma.chatMessage.createMany({
+            data: [
+              {
+                chatRoomId: chatRoom.id,
+                waMessageId,
+                direction: "INBOUND",
+                senderType: "CUSTOMER",
+                messageType,
+                content: combinedText,
+              },
+              {
+                chatRoomId: chatRoom.id,
+                waMessageId: sendHoldRes.waMessageId,
+                direction: "OUTBOUND",
+                senderType: "AI_BOT",
+                messageType: "TEXT",
+                content: slipHoldReply,
+                aiToolCalls: ["bank_transfer_manual_review_hold"],
+              },
+            ],
+          }),
+          this.realtime.broadcastChat(
+            "message-received",
+            {
+              chatRoomId: chatRoom.id,
+              phone: customerPhone,
+              customerName,
+              message: combinedText,
+              direction: "INBOUND",
+              isAiActive: chatRoom.isAiActive,
+            },
+            resolvedTenantId
+          ),
+          this.realtime.broadcastChat(
+            "message-sent",
+            {
+              chatRoomId: chatRoom.id,
+              phone: customerPhone,
+              customerName,
+              message: slipHoldReply,
+              direction: "OUTBOUND",
+            },
+            resolvedTenantId
+          ),
+          this.sendAdminAlert(
+            `🏦 *[${creds.tenantName} - Bank Slip Verification Required]*\nCustomer: ${customerName} (+${customerPhone})\nAction: Uploaded a Bank Transfer Slip / Image on WhatsApp.\nStatus: Awaiting Manual Staff Approval.`,
+            `${customerName} (+${customerPhone})`,
+            "Bank Transfer Slip Uploaded",
+            resolvedTenantId,
+            graphBaseUrl
+          ),
+        ]);
+
+        return {
+          success: true,
+          tenantId: resolvedTenantId,
+          sentToWhatsApp: sendHoldRes.success,
+          waMessageId: sendHoldRes.waMessageId,
+          replyText: slipHoldReply,
+          tools: ["bank_transfer_manual_review_hold"],
+        };
+      }
+
+      // 3. Persist Customer & ChatRoom scoped to Tenant
+      let customer = await this.prisma.customer.findFirst({
+        where: { phone: customerPhone },
+      });
       if (!customer) {
         customer = await this.prisma.customer.create({
-          data: { name: customerName, phone: customerPhone, whatsappId: customerPhone },
+          data: {
+            tenantId: resolvedTenantId,
+            name: customerName,
+            phone: customerPhone,
+            whatsappId: customerPhone,
+          },
         });
       }
 
-      let chatRoom = await this.prisma.chatRoom.findUnique({
+      let chatRoom = await this.prisma.chatRoom.findFirst({
         where: { whatsappPhone: customerPhone },
       });
       if (!chatRoom) {
         chatRoom = await this.prisma.chatRoom.create({
           data: {
+            tenantId: resolvedTenantId,
             customerId: customer.id,
             whatsappPhone: customerPhone,
             customerName,
@@ -571,24 +1251,88 @@ export class WhatsappService {
         });
       }
 
-      return chatRoom;
-    })();
+      const tenantPaused =
+        !tenant ||
+        tenant.status === TenantStatus.SUSPENDED ||
+        tenant.status === TenantStatus.INACTIVE ||
+        !creds.isAiAutoReplyEnabled;
 
-    const [chatRoom, aiResult] = await Promise.all([saveCustomerAndRoomTask, aiTask]);
+      if (!chatRoom.isAiActive || tenantPaused) {
+        await this.prisma.chatMessage.create({
+          data: {
+            chatRoomId: chatRoom.id,
+            waMessageId,
+            direction: "INBOUND",
+            senderType: "CUSTOMER",
+            messageType,
+            content: combinedText,
+          },
+        });
 
-    // Format inbound content (if voice note, include playable audio dataUrl + transcribed text for CRM Chat View)
-    if (messageType === "AUDIO") {
-      const transcriptLabel = aiResult.voiceTranscript
-        ? `🎤 "${aiResult.voiceTranscript}"`
-        : "🎤 [Voice Message Received]";
-      combinedText = audioBinary?.dataUrl
-        ? `📎 [AUDIO: Voice_Message.ogg]\n${audioBinary.dataUrl}\n${transcriptLabel}`
-        : transcriptLabel;
-    }
+        await this.realtime
+          .broadcastChat(
+            "message-received",
+            {
+              chatRoomId: chatRoom.id,
+              phone: customerPhone,
+              customerName,
+              message: combinedText,
+              direction: "INBOUND",
+              isAiActive: chatRoom.isAiActive,
+              aiBlockedReason: !chatRoom.isAiActive
+                ? "HUMAN_HANDOVER"
+                : "AI_DISABLED_BY_TENANT",
+            },
+            resolvedTenantId
+          )
+          .catch(() => {});
 
-    // Save inbound message and broadcast to CRM Live Chat
-    this.prisma.chatMessage
-      .create({
+        return {
+          success: true,
+          tenantId: resolvedTenantId,
+          aiPaused: true,
+          reason: !chatRoom.isAiActive ? "HUMAN_HANDOVER" : "AI_DISABLED_BY_TENANT",
+        };
+      }
+
+      // Download voice note if AUDIO
+      let audioBinary: { base64: string; mimeType: string; dataUrl: string } | null = null;
+      if (messageType === "AUDIO" && mediaId) {
+        audioBinary = await this.fetchWhatsAppMediaBinary(
+          mediaId,
+          resolvedTenantId,
+          graphBaseUrl
+        );
+      }
+
+      this.realtime
+        .broadcastChat(
+          "ai-typing",
+          { chatRoomId: chatRoom.id, phone: customerPhone, isTyping: true },
+          resolvedTenantId
+        )
+        .catch(() => {});
+
+      const aiResult = await this.aiAgent.runAgenticLoop({
+        tenantId: resolvedTenantId,
+        customerPhone,
+        customerName,
+        incomingMessage: combinedText,
+        messageType,
+        audioBase64: audioBinary?.base64,
+        audioMimeType: audioBinary?.mimeType,
+      });
+
+      if (messageType === "AUDIO") {
+        const transcriptLabel = aiResult.voiceTranscript
+          ? `🎤 "${aiResult.voiceTranscript}"`
+          : "🎤 [Voice Message Received]";
+        combinedText = audioBinary?.dataUrl
+          ? `📎 [AUDIO: Voice_Message.ogg]\n${audioBinary.dataUrl}\n${transcriptLabel}`
+          : transcriptLabel;
+      }
+
+      await this.prisma.chatMessage.create({
         data: {
           chatRoomId: chatRoom.id,
           waMessageId,
@@ -597,86 +1341,86 @@ export class WhatsappService {
           messageType,
           content: combinedText,
         },
-      })
-      .then(() => {
-        this.realtime
-          .broadcastChat("message-received", {
+      });
+
+      this.realtime
+        .broadcastChat(
+          "message-received",
+          {
             chatRoomId: chatRoom.id,
             phone: customerPhone,
             customerName,
             message: combinedText,
             direction: "INBOUND",
             isAiActive: chatRoom.isAiActive,
-          })
-          .catch(() => {});
-      })
-      .catch(() => {});
+          },
+          resolvedTenantId
+        )
+        .catch(() => {});
 
-    // If AI was paused by staff (Staff Mode), don't send the AI reply
-    if (!chatRoom.isAiActive) {
-      return {
-        success: true,
-        aiPaused: true,
-        message: "Chat in Human Handover mode.",
-      };
-    }
+      const replyBubbles = this.splitIntoCleanBubbles(aiResult.replyText);
+      const sentBubbles: Array<{
+        text: string;
+        crmContent: string;
+        msgType: "TEXT" | "IMAGE";
+        mediaUrl?: string;
+        waMessageId: string;
+        success: boolean;
+      }> = [];
 
-    // 4. Split reply into 1 to 3 clean, structured WhatsApp bubbles (avoiding "Read more" truncation!)
-    const replyBubbles = this.splitIntoCleanBubbles(aiResult.replyText);
-    const sentBubbles: Array<{
-      text: string;
-      crmContent: string;
-      msgType: "TEXT" | "IMAGE";
-      mediaUrl?: string;
-      waMessageId: string;
-      success: boolean;
-    }> = [];
+      for (let i = 0; i < replyBubbles.length; i++) {
+        const bubbleText = replyBubbles[i];
 
-    for (let i = 0; i < replyBubbles.length; i++) {
-      const bubbleText = replyBubbles[i];
-
-      // If this inquiry is about a specific product, send the FIRST bubble as an official WhatsApp Image Message (Product Photo + Bubble 1 Caption)!
-      if (i === 0 && aiResult.productMediaCard?.imageUrl) {
-        const imgUrl = aiResult.productMediaCard.imageUrl;
-        const imgRes = await this.sendImageMessage(customerPhone, imgUrl, bubbleText);
-        if (imgRes.success) {
-          const crmImgContent = `📎 [IMAGE: ${aiResult.productMediaCard.name}]\n${imgUrl}\n${bubbleText}`;
-          sentBubbles.push({
-            text: bubbleText,
-            crmContent: crmImgContent,
-            msgType: "IMAGE",
-            mediaUrl: imgUrl,
-            waMessageId: imgRes.waMessageId,
-            success: true,
-          });
-          continue;
+        if (i === 0 && aiResult.productMediaCard?.imageUrl) {
+          const imgUrl = aiResult.productMediaCard.imageUrl;
+          const imgRes = await this.sendImageMessage(
+            customerPhone,
+            imgUrl,
+            bubbleText,
+            resolvedTenantId,
+            graphBaseUrl
+          );
+          if (imgRes.success) {
+            const crmImgContent = `📎 [IMAGE: ${aiResult.productMediaCard.name}]\n${imgUrl}\n${bubbleText}`;
+            sentBubbles.push({
+              text: bubbleText,
+              crmContent: crmImgContent,
+              msgType: "IMAGE",
+              mediaUrl: imgUrl,
+              waMessageId: imgRes.waMessageId,
+              success: true,
+            });
+            continue;
+          }
         }
+
+        const res = await this.sendMessage(
+          customerPhone,
+          bubbleText,
+          resolvedTenantId,
+          graphBaseUrl
+        );
+        sentBubbles.push({
+          text: bubbleText,
+          crmContent: bubbleText,
+          msgType: "TEXT",
+          waMessageId: res.waMessageId,
+          success: res.success,
+        });
       }
 
-      const res = await this.sendMessage(customerPhone, bubbleText);
-      sentBubbles.push({
-        text: bubbleText,
-        crmContent: bubbleText,
-        msgType: "TEXT",
-        waMessageId: res.waMessageId,
-        success: res.success,
-      });
-    }
+      const lastBubble = sentBubbles[sentBubbles.length - 1] || {
+        text: aiResult.replyText,
+        crmContent: aiResult.replyText,
+        msgType: "TEXT" as const,
+        waMessageId: `wamid.${Date.now()}`,
+        success: false,
+      };
 
-    const lastBubble = sentBubbles[sentBubbles.length - 1] || {
-      text: aiResult.replyText,
-      crmContent: aiResult.replyText,
-      msgType: "TEXT" as const,
-      waMessageId: `wamid.${Date.now()}`,
-      success: false,
-    };
-
-    // 5. Persist outbound message bubble(s), broadcast to CRM dashboard, and send Admin alerts concurrently
-    await Promise.all([
-      (async () => {
-        for (const b of sentBubbles) {
-          await this.prisma.chatMessage.create({
-            data: {
+      await Promise.all([
+        Promise.all([
+          this.prisma.chatMessage.createMany({
+            data: sentBubbles.map((b) => ({
               chatRoomId: chatRoom.id,
               waMessageId: b.waMessageId,
               direction: "OUTBOUND",
@@ -685,61 +1429,78 @@ export class WhatsappService {
               content: b.crmContent,
               mediaUrl: b.mediaUrl,
               aiToolCalls: aiResult.executedTools,
+            })),
+          }),
+          this.prisma.chatRoom.update({
+            where: { id: chatRoom.id },
+            data: {
+              lastMessageText: lastBubble.text,
+              lastMessageAt: new Date(),
             },
-          });
-        }
-      })(),
-      this.prisma.chatRoom.update({
-        where: { id: chatRoom.id },
-        data: {
-          lastMessageText: lastBubble.text,
-          lastMessageAt: new Date(),
-        },
-      }),
-      (async () => {
-        for (const b of sentBubbles) {
-          await this.realtime
-            .broadcastChat("message-sent", {
-              chatRoomId: chatRoom.id,
-              phone: customerPhone,
-              customerName,
-              message: b.crmContent,
-              direction: "OUTBOUND",
-              tools: aiResult.executedTools,
-            })
+          }),
+        ]).then(() => {
+          this.realtime
+            .broadcastChat(
+              "ai-typing",
+              { chatRoomId: chatRoom.id, phone: customerPhone, isTyping: false },
+              resolvedTenantId
+            )
             .catch(() => {});
-        }
-      })(),
-      (async () => {
-        if (aiResult.bankTransferAlert) {
-          await this.sendAdminAlert(
-            `🏦 *[TrueHive Bank Transfer Order Request]*\nCustomer: ${customerName} (+${customerPhone})\nDetails: ${aiResult.bankTransferAlert}\nStatus: Awaiting Bank Slip & Manual Staff Approval.\n👉 Please check TrueHive CRM Live Chat:\nhttps://main.d37dp08oxfbpii.amplifyapp.com/chats`,
-            `${customerName} (+${customerPhone})`,
-            `Bank Transfer Order: ${aiResult.bankTransferAlert}`
-          );
-        } else if (aiResult.createdOrderNumber) {
-          await this.sendAdminAlert(
-            `🎉 *[TrueHive New Order Alert]*\nOrder #: ${aiResult.createdOrderNumber}\nCustomer: ${customerName} (+${customerPhone})\nDetails: ${aiResult.orderSummary || "Cash on Delivery (COD)"}\n👉 Please check TrueHive CRM Order Management:\nhttps://main.d37dp08oxfbpii.amplifyapp.com/orders`,
-            `${customerName} (+${customerPhone})`,
-            `New Order #${aiResult.createdOrderNumber} (${aiResult.orderSummary || "COD"})`
-          );
-        } else if (aiResult.handoverTriggered) {
-          await this.sendAdminAlert(
-            `🚨 *[TrueHive Staff Assistance Alert]*\nCustomer: ${customerName} (+${customerPhone}) requested human staff assistance on WhatsApp!\nMessage: ${combinedText}\n👉 Open CRM Live Chat:\nhttps://main.d37dp08oxfbpii.amplifyapp.com/chats`,
-            `${customerName} (+${customerPhone})`,
-            `Requested Human Staff Assistance: ${combinedText}`
-          );
-        }
-      })(),
-    ]);
+          for (const b of sentBubbles) {
+            this.realtime
+              .broadcastChat(
+                "message-sent",
+                {
+                  chatRoomId: chatRoom.id,
+                  phone: customerPhone,
+                  customerName,
+                  message: b.crmContent,
+                  direction: "OUTBOUND",
+                  tools: aiResult.executedTools,
+                },
+                resolvedTenantId
+              )
+              .catch(() => {});
+          }
+        }),
+        (async () => {
+          if (aiResult.bankTransferAlert) {
+            await this.sendAdminAlert(
+              `🏦 *[${creds.tenantName} - Bank Transfer Order Request]*\nCustomer: ${customerName} (+${customerPhone})\nDetails: ${aiResult.bankTransferAlert}\nStatus: Awaiting Bank Slip & Manual Staff Approval.`,
+              `${customerName} (+${customerPhone})`,
+              `Bank Transfer Order: ${aiResult.bankTransferAlert}`,
+              resolvedTenantId,
+              graphBaseUrl
+            );
+          } else if (aiResult.createdOrderNumber) {
+            await this.sendAdminAlert(
+              `🎉 *[${creds.tenantName} - New Order Alert]*\nOrder #: ${aiResult.createdOrderNumber}\nCustomer: ${customerName} (+${customerPhone})\nDetails: ${aiResult.orderSummary || "Cash on Delivery (COD)"}`,
+              `${customerName} (+${customerPhone})`,
+              `New Order #${aiResult.createdOrderNumber}`,
+              resolvedTenantId,
+              graphBaseUrl
+            );
+          } else if (aiResult.handoverTriggered) {
+            await this.sendAdminAlert(
+              `🚨 *[${creds.tenantName} - Staff Assistance Alert]*\nCustomer: ${customerName} (+${customerPhone}) requested human staff assistance on WhatsApp!\nMessage: ${combinedText}`,
+              `${customerName} (+${customerPhone})`,
+              `Requested Human Staff Assistance: ${combinedText}`,
+              resolvedTenantId,
+              graphBaseUrl
+            );
+          }
+        })(),
+      ]);
 
-    return {
-      success: true,
-      sentToWhatsApp: lastBubble.success,
-      waMessageId: lastBubble.waMessageId,
-      replyText: replyBubbles.join("\n\n"),
-      bubblesSent: sentBubbles.length,
-      tools: aiResult.executedTools,
-    };
+      return {
+        success: true,
+        tenantId: resolvedTenantId,
+        sentToWhatsApp: lastBubble.success,
+        waMessageId: lastBubble.waMessageId,
+        replyText: replyBubbles.join("\n\n"),
+        bubblesSent: sentBubbles.length,
+        tools: aiResult.executedTools,
+      };
+    });
   }
 }

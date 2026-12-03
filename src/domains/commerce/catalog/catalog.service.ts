@@ -131,7 +131,7 @@ export class CatalogService {
 
     let slug = baseSlug;
     let counter = 1;
-    while (await this.prisma.category.findUnique({ where: { slug } })) {
+    while (await this.prisma.category.findFirst({ where: { slug } })) {
       slug = `${baseSlug}-${counter}`;
       counter++;
     }
@@ -246,7 +246,7 @@ export class CatalogService {
     if (!baseSlug) baseSlug = "product";
     let slug = baseSlug;
     let counter = 1;
-    while (await this.prisma.product.findUnique({ where: { slug } })) {
+    while (await this.prisma.product.findFirst({ where: { slug } })) {
       slug = `${baseSlug}-${counter}`;
       counter++;
     }

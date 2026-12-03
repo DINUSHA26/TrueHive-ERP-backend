@@ -9,10 +9,100 @@ datasource db {
 }
 
 // ==========================================
+// 0. MULTI-TENANT CORE & BYOK WHATSAPP CLOUD API
+// ==========================================
+
+enum TenantStatus {
+  ACTIVE
+  TRIAL
+  SUSPENDED
+  INACTIVE
+}
+
+model Tenant {
+  id                   String                @id @default(cuid())
+  name                 String                // Business / Workspace Name (TrueHive Wellness | HumanTec)
+  slug                 String                @unique // "truehive" | "humantec"
+  email                String
+  phone                String?
+  logoUrl              String?
+  bannerUrl            String?
+  address              String?
+  city                 String?
+  district             String?
+  currency             String                @default("LKR")
+  timezone             String                @default("Asia/Colombo")
+  taxRate              Float                 @default(0)
+  receiptHeader        String?
+  receiptFooter        String?
+  documentTemplate     Json?
+  aiSystemInstructions String?               @db.Text
+  googleLiveDocId      String?
+  googleLiveSheetId    String?
+  status               TenantStatus          @default(ACTIVE)
+  createdAt            DateTime              @default(now())
+  updatedAt            DateTime              @updatedAt
+
+  users                User[]
+  whatsappConfig       TenantWhatsAppConfig?
+  customers            Customer[]
+  leads                Lead[]
+  chatRooms            ChatRoom[]
+  categories           Category[]
+  products             Product[]
+  ingredients          Ingredient[]
+  stockMovements       StockMovement[]
+  suppliers            Supplier[]
+  purchaseOrders       PurchaseOrder[]
+  orders               Order[]
+  financialAccounts    FinancialAccount[]
+  cashFlowTransactions CashFlowTransaction[]
+  googleReportSyncs    GoogleReportSync[]
+  marketingCampaigns   MarketingCampaign[]
+  customerCreditBills  CustomerCreditBill[]
+  supplierBills        SupplierBill[]
+  pettyCashFunds       PettyCashFund[]
+  pettyCashVouchers    PettyCashVoucher[]
+  fundTransfers        FundTransfer[]
+  quotations           Quotation[]
+  invoices             Invoice[]
+  employees            Employee[]
+
+  @@index([email])
+  @@index([status])
+}
+
+model TenantWhatsAppConfig {
+  id                   String    @id @default(cuid())
+  tenantId             String    @unique
+  onboardingMode       String    @default("BYOK")
+  phoneNumberId        String    @unique
+  wabaId               String?
+  encryptedAccessToken String    @db.Text
+  webhookVerifyToken   String
+  displayPhoneNumber   String?
+  verifiedBusinessName String?
+  qualityRating        String?
+  adminAlertPhone      String?
+  isAiAutoReplyEnabled Boolean   @default(true)
+  isConnected          Boolean   @default(false)
+  lastVerifiedAt       DateTime?
+  lastWebhookAt        DateTime?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  tenant               Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([phoneNumberId])
+}
+
+// ==========================================
 // 1. AUTHENTICATION & RBAC
 // ==========================================
 
 enum RoleType {
+  PLATFORM_SUPER_ADMIN
+  TENANT_OWNER
   SUPER_ADMIN
   MANAGER
   CASHIER_POS
@@ -22,22 +112,27 @@ enum RoleType {
 }
 
 model User {
-  id           String        @id @default(cuid())
-  name         String
-  email        String        @unique
-  phone        String?
-  passwordHash String
-  role         RoleType      @default(SUPPORT_AGENT)
-  permissions  Json?         // Granular module permissions array
-  fcmToken     String?       // Firebase Cloud Messaging token for push notifications
-  isActive     Boolean       @default(true)
-  lastLoginAt  DateTime?
-  createdAt    DateTime      @default(now())
-  updatedAt    DateTime      @updatedAt
+  id            String        @id @default(cuid())
+  tenantId      String?
+  name          String
+  email         String        @unique
+  phone         String?
+  passwordHash  String
+  role          RoleType      @default(SUPPORT_AGENT)
+  permissions   Json?         // Granular module permissions array
+  fcmToken      String?       // Firebase Cloud Messaging token for push notifications
+  isActive      Boolean       @default(true)
+  lastLoginAt   DateTime?
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
 
-  sessions     UserSession[]
-  assignedLeads Lead[]       @relation("AssignedAgentLeads")
-  assignedChats ChatRoom[]   @relation("AssignedAgentChats")
+  tenant        Tenant?       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  sessions      UserSession[]
+  assignedLeads Lead[]        @relation("AssignedAgentLeads")
+  assignedChats ChatRoom[]    @relation("AssignedAgentChats")
+
+  @@index([tenantId])
+  @@index([role])
 }
 
 model UserSession {
@@ -73,10 +168,11 @@ enum LeadIntent {
 
 model Customer {
   id             String                  @id @default(cuid())
-  customerCode   String?                 @unique // e.g. CUST-0001, CUST-0002
+  tenantId       String?
+  customerCode   String?                 // e.g. CUST-0001, CUST-0002
   name           String
-  phone          String                  @unique
-  whatsappId     String?                 @unique
+  phone          String
+  whatsappId     String?
   nic            String?
   email          String?
   address        String?
@@ -95,6 +191,7 @@ model Customer {
   createdAt      DateTime                @default(now())
   updatedAt      DateTime                @updatedAt
 
+  tenant         Tenant?                 @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   leads          Lead[]
   chatRooms      ChatRoom[]
   orders         Order[]
@@ -102,10 +199,17 @@ model Customer {
   creditPayments CustomerCreditPayment[]
   quotations     Quotation[]
   invoices       Invoice[]
+
+  @@unique([tenantId, customerCode])
+  @@unique([tenantId, phone])
+  @@unique([tenantId, whatsappId])
+  @@index([tenantId])
+  @@index([phone])
 }
 
 model Lead {
   id                 String         @id @default(cuid())
+  tenantId           String?
   customerId         String?
   customerName       String
   phone              String
@@ -122,10 +226,12 @@ model Lead {
   createdAt          DateTime       @default(now())
   updatedAt          DateTime       @updatedAt
 
+  tenant             Tenant?        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   customer           Customer?      @relation(fields: [customerId], references: [id])
   assignedAgent      User?          @relation("AssignedAgentLeads", fields: [assignedAgentId], references: [id])
   callNotes          LeadCallNote[]
 
+  @@index([tenantId, stage])
   @@index([stage])
   @@index([intent])
   @@index([nextFollowUpAt])
@@ -153,23 +259,29 @@ enum HandoverStatus {
 }
 
 model ChatRoom {
-  id              String         @id @default(cuid())
-  customerId      String?
-  whatsappPhone   String         @unique
-  customerName    String
-  isAiActive      Boolean        @default(true)
-  handoverStatus  HandoverStatus @default(AI_ACTIVE)
+  id               String         @id @default(cuid())
+  tenantId         String?
+  customerId       String?
+  whatsappPhone    String
+  customerName     String
+  isAiActive       Boolean        @default(true)
+  handoverStatus   HandoverStatus @default(AI_ACTIVE)
   escalationReason String?
-  assignedAgentId String?
-  unreadCount     Int            @default(0)
-  lastMessageText String?
-  lastMessageAt   DateTime       @default(now())
-  createdAt       DateTime       @default(now())
-  updatedAt       DateTime       @updatedAt
+  assignedAgentId  String?
+  unreadCount      Int            @default(0)
+  lastMessageText  String?
+  lastMessageAt    DateTime       @default(now())
+  createdAt        DateTime       @default(now())
+  updatedAt        DateTime       @updatedAt
 
-  customer        Customer?      @relation(fields: [customerId], references: [id])
-  assignedAgent   User?          @relation("AssignedAgentChats", fields: [assignedAgentId], references: [id])
-  messages        ChatMessage[]
+  tenant           Tenant?        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  customer         Customer?      @relation(fields: [customerId], references: [id])
+  assignedAgent    User?          @relation("AssignedAgentChats", fields: [assignedAgentId], references: [id])
+  messages         ChatMessage[]
+
+  @@unique([tenantId, whatsappPhone])
+  @@index([tenantId, lastMessageAt])
+  @@index([whatsappPhone])
 }
 
 model ChatMessage {
@@ -195,8 +307,9 @@ model ChatMessage {
 
 model Category {
   id          String     @id @default(cuid())
-  name        String     @unique
-  slug        String     @unique
+  tenantId    String?
+  name        String
+  slug        String
   description String?
   image       String?
   parentId    String?
@@ -207,18 +320,23 @@ model Category {
   createdAt   DateTime   @default(now())
   updatedAt   DateTime   @default(now()) @updatedAt
 
+  tenant      Tenant?    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   products    Product[]
 
+  @@unique([tenantId, name])
+  @@unique([tenantId, slug])
+  @@index([tenantId])
   @@index([slug])
   @@index([parentId])
 }
 
 model Product {
   id             String                 @id @default(cuid())
+  tenantId       String?
   name           String
-  slug           String                 @unique
-  sku            String                 @unique
-  barcode        String                 @unique // CODE128 / EAN13 barcode
+  slug           String
+  sku            String
+  barcode        String                 // CODE128 / EAN13 barcode
   categoryId     String?
   description    String?
   imageUrl       String?
@@ -236,6 +354,7 @@ model Product {
   createdAt      DateTime               @default(now())
   updatedAt      DateTime               @updatedAt
 
+  tenant         Tenant?                @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   category       Category?              @relation(fields: [categoryId], references: [id])
   variants       ProductVariant[]
   bomItems       ProductIngredientBOM[]
@@ -243,6 +362,13 @@ model Product {
   stockMovements StockMovement[]
   quotationItems QuotationItem[]
   invoiceItems   InvoiceItem[]
+
+  @@unique([tenantId, slug])
+  @@unique([tenantId, sku])
+  @@unique([tenantId, barcode])
+  @@index([tenantId, isActive])
+  @@index([sku])
+  @@index([barcode])
 }
 
 model ProductVariant {
@@ -250,8 +376,8 @@ model ProductVariant {
   productId       String
   name            String      // e.g. "Size / Color", "1kg", "XL"
   value           String?     // e.g. "XL / Blue", "1kg"
-  sku             String      @unique
-  barcode         String      @unique
+  sku             String
+  barcode         String
   sellingPrice    Float
   priceAdjustment Float?      @default(0)
   currentStock    Float       @default(0)
@@ -260,13 +386,18 @@ model ProductVariant {
 
   product         Product     @relation(fields: [productId], references: [id], onDelete: Cascade)
   orderItems      OrderItem[]
+
+  @@unique([productId, sku])
+  @@index([sku])
+  @@index([barcode])
 }
 
 model Ingredient {
   id             String                 @id @default(cuid())
+  tenantId       String?
   name           String
-  sku            String                 @unique
-  barcode        String?                @unique
+  sku            String
+  barcode        String?
   unit           String                 @default("kg") // kg, g, L, ml, pcs, m
   currentStock   Float                  @default(0)
   reorderLevel   Float                  @default(5)
@@ -276,10 +407,15 @@ model Ingredient {
   createdAt      DateTime               @default(now())
   updatedAt      DateTime               @updatedAt
 
+  tenant         Tenant?                @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   supplier       Supplier?              @relation(fields: [supplierId], references: [id])
   bomUsages      ProductIngredientBOM[]
   stockMovements StockMovement[]
   poItems        PurchaseOrderItem[]
+
+  @@unique([tenantId, sku])
+  @@unique([tenantId, barcode])
+  @@index([tenantId])
 }
 
 model ProductIngredientBOM {
@@ -307,6 +443,7 @@ enum StockMovementType {
 
 model StockMovement {
   id             String            @id @default(cuid())
+  tenantId       String?
   productId      String?
   ingredientId   String?
   type           StockMovementType
@@ -318,8 +455,11 @@ model StockMovement {
   createdBy      String?
   createdAt      DateTime          @default(now())
 
+  tenant         Tenant?           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   product        Product?          @relation(fields: [productId], references: [id])
   ingredient     Ingredient?       @relation(fields: [ingredientId], references: [id])
+
+  @@index([tenantId, createdAt])
 }
 
 // ==========================================
@@ -328,7 +468,8 @@ model StockMovement {
 
 model Supplier {
   id               String                @id @default(cuid())
-  supplierCode     String?               @unique // e.g. SUP-0001
+  tenantId         String?
+  supplierCode     String?               // e.g. SUP-0001
   name             String
   contactPerson    String?
   phone            String
@@ -342,15 +483,20 @@ model Supplier {
   createdAt        DateTime              @default(now())
   updatedAt        DateTime              @updatedAt
 
+  tenant           Tenant?               @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   ingredients      Ingredient[]
   purchaseOrders   PurchaseOrder[]
   supplierBills    SupplierBill[]
   supplierPayments SupplierBillPayment[]
+
+  @@unique([tenantId, supplierCode])
+  @@index([tenantId])
 }
 
 model PurchaseOrder {
   id           String              @id @default(cuid())
-  poNumber     String              @unique
+  tenantId     String?
+  poNumber     String
   supplierId   String
   status       String              @default("DRAFT") // DRAFT, SENT, PARTIAL_GRN, COMPLETED, CANCELLED
   totalAmount  Float               @default(0)
@@ -361,8 +507,12 @@ model PurchaseOrder {
   createdAt    DateTime            @default(now())
   updatedAt    DateTime            @updatedAt
 
+  tenant       Tenant?             @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   supplier     Supplier            @relation(fields: [supplierId], references: [id])
   items        PurchaseOrderItem[]
+
+  @@unique([tenantId, poNumber])
+  @@index([tenantId])
 }
 
 model PurchaseOrderItem {
@@ -418,8 +568,9 @@ enum PaymentStatus {
 
 model Order {
   id               String               @id @default(cuid())
-  orderNumber      String               @unique // e.g. #ORD-2501 or #POS-1001
-  barcode          String               @unique
+  tenantId         String?
+  orderNumber      String               // e.g. #ORD-2501 or #POS-1001
+  barcode          String
   customerId       String?
   customerName     String
   customerPhone    String
@@ -455,12 +606,17 @@ model Order {
   createdAt        DateTime             @default(now())
   updatedAt        DateTime             @updatedAt
 
+  tenant           Tenant?              @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   customer         Customer?            @relation(fields: [customerId], references: [id])
   items            OrderItem[]
   statusHistory    OrderStatusHistory[]
   quotations       Quotation[]
   invoice          Invoice?
 
+  @@unique([tenantId, orderNumber])
+  @@unique([tenantId, barcode])
+  @@index([tenantId, status])
+  @@index([tenantId, createdAt])
   @@index([status])
   @@index([source])
   @@index([createdAt])
@@ -512,6 +668,7 @@ enum TransactionType {
 
 model FinancialAccount {
   id            String                @id @default(cuid())
+  tenantId      String?
   name          String                // e.g. "Main Cash Drawer", "Commercial Bank", "COD Pending Wallet"
   type          String                // CASH_DRAWER, BANK_ACCOUNT, COD_WALLET
   balance       Float                 @default(0)
@@ -520,12 +677,16 @@ model FinancialAccount {
   createdAt     DateTime              @default(now())
   updatedAt     DateTime              @updatedAt
 
+  tenant        Tenant?               @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   transactions  CashFlowTransaction[]
+
+  @@index([tenantId])
 }
 
 model CashFlowTransaction {
   id               String            @id @default(cuid())
-  transactionCode  String            @unique
+  tenantId         String?
+  transactionCode  String
   accountId        String?
   type             TransactionType
   category         String            // POS_SALE, WHATSAPP_ORDER, RAW_MATERIAL_PO, UTILITY, RENT, SALARY, AD_SPEND
@@ -539,8 +700,11 @@ model CashFlowTransaction {
   transactionDate  DateTime          @default(now())
   createdAt        DateTime          @default(now())
 
+  tenant           Tenant?           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   account          FinancialAccount? @relation(fields: [accountId], references: [id])
 
+  @@unique([tenantId, transactionCode])
+  @@index([tenantId, transactionDate])
   @@index([type, transactionDate])
 }
 
@@ -550,6 +714,7 @@ model CashFlowTransaction {
 
 model GoogleReportSync {
   id            String   @id @default(cuid())
+  tenantId      String?
   reportTitle   String
   reportType    String   // DAILY_SUMMARY, MONTHLY_PNL, INVENTORY_BOM_AUDIT
   googleDocId   String?
@@ -559,10 +724,15 @@ model GoogleReportSync {
   aiNarrative   String?
   syncStatus    String   @default("SUCCESS")
   lastSyncedAt  DateTime @default(now())
+
+  tenant        Tenant?  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId])
 }
 
 model MarketingCampaign {
   id              String   @id @default(cuid())
+  tenantId        String?
   name            String
   channel         String   // WHATSAPP_BROADCAST, ZOHO_CAMPAIGN, RESEND_EMAIL
   targetSegment   String   // ALL, HIGH_INTENT, VIP, OVERDUE_LEADS
@@ -571,6 +741,10 @@ model MarketingCampaign {
   sentCount       Int      @default(0)
   status          String   @default("COMPLETED")
   createdAt       DateTime @default(now())
+
+  tenant          Tenant?  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId])
 }
 
 // ==========================================
@@ -579,7 +753,8 @@ model MarketingCampaign {
 
 model CustomerCreditBill {
   id           String                  @id @default(cuid())
-  billNumber   String                  @unique // e.g. CB-1001, INV-886000
+  tenantId     String?
+  billNumber   String                  // e.g. CB-1001, INV-886000
   customerId   String
   customerName String
   orderId      String?
@@ -596,8 +771,12 @@ model CustomerCreditBill {
   createdAt    DateTime                @default(now())
   updatedAt    DateTime                @updatedAt
 
+  tenant       Tenant?                 @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   customer     Customer                @relation(fields: [customerId], references: [id], onDelete: Cascade)
   payments     CustomerCreditPayment[]
+
+  @@unique([tenantId, billNumber])
+  @@index([tenantId, status])
 }
 
 model CustomerCreditPayment {
@@ -617,7 +796,8 @@ model CustomerCreditPayment {
 
 model SupplierBill {
   id            String                @id @default(cuid())
-  billNumber    String                @unique // e.g. SB-1001, 11111
+  tenantId      String?
+  billNumber    String                // e.g. SB-1001, 11111
   supplierId    String
   supplierName  String
   poGrnNumber   String?               // e.g. 22222
@@ -636,8 +816,12 @@ model SupplierBill {
   createdAt     DateTime              @default(now())
   updatedAt     DateTime              @updatedAt
 
+  tenant        Tenant?               @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   supplier      Supplier              @relation(fields: [supplierId], references: [id], onDelete: Cascade)
   payments      SupplierBillPayment[]
+
+  @@unique([tenantId, billNumber])
+  @@index([tenantId, status])
 }
 
 model SupplierBillPayment {
@@ -661,6 +845,7 @@ model SupplierBillPayment {
 
 model PettyCashFund {
   id             String             @id @default(cuid())
+  tenantId       String?
   name           String             // e.g. "Main Office Petty Cash", "Retail Counter Fund"
   branch         String             @default("Head Office")
   custodian      String             // Custodian in charge, e.g. "Dinusha (Finance)"
@@ -672,13 +857,17 @@ model PettyCashFund {
   createdAt      DateTime           @default(now())
   updatedAt      DateTime           @updatedAt
 
+  tenant         Tenant?            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   vouchers       PettyCashVoucher[]
   cashCounts     PettyCashCount[]
+
+  @@index([tenantId])
 }
 
 model PettyCashVoucher {
   id              String         @id @default(cuid())
-  voucherCode     String         @unique // e.g. "PC-001", "PC-002"
+  tenantId        String?
+  voucherCode     String         // e.g. "PC-001", "PC-002"
   fundId          String
   category        String         // Stationery, Refreshments, Transport, Printing, Cleaning, Maintenance, Other
   amount          Float
@@ -693,8 +882,11 @@ model PettyCashVoucher {
   createdAt       DateTime       @default(now())
   updatedAt       DateTime       @updatedAt
 
+  tenant          Tenant?        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   fund            PettyCashFund  @relation(fields: [fundId], references: [id], onDelete: Cascade)
 
+  @@unique([tenantId, voucherCode])
+  @@index([tenantId])
   @@index([fundId, status])
 }
 
@@ -718,7 +910,8 @@ model PettyCashCount {
 
 model FundTransfer {
   id           String   @id @default(cuid())
-  transferCode String   @unique // e.g. "TRF-1001"
+  tenantId     String?
+  transferCode String   // e.g. "TRF-1001"
   fromAccount  String   // e.g. "Commercial Bank Account", "POS Till"
   toAccount    String   // e.g. "Main Office Petty Cash"
   amount       Float
@@ -729,6 +922,10 @@ model FundTransfer {
   transferDate DateTime @default(now())
   createdAt    DateTime @default(now())
 
+  tenant       Tenant?  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, transferCode])
+  @@index([tenantId, transferDate])
   @@index([transferDate])
 }
 
@@ -747,7 +944,8 @@ enum QuotationStatus {
 
 model Quotation {
   id                  String          @id @default(cuid())
-  quoteNumber         String          @unique // e.g. "QT-1001", "QT-1002"
+  tenantId            String?
+  quoteNumber         String          // e.g. "QT-1001", "QT-1002"
   date                DateTime        @default(now())
   validUntil          DateTime?
   status              QuotationStatus @default(DRAFT)
@@ -763,7 +961,7 @@ model Quotation {
   projectTitle        String?
   projectDesc         String?
   vehicleNo           String?         // Vehicle No or custom reference (e.g. CAY 6271)
-  preparedBy          String?         @default("Fashion dora")
+  preparedBy          String?         @default("TrueHive ERP")
   notes               String?
 
   // Financial Breakdown
@@ -787,10 +985,13 @@ model Quotation {
   createdAt           DateTime        @default(now())
   updatedAt           DateTime        @updatedAt
 
+  tenant              Tenant?         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   customer            Customer?       @relation(fields: [customerId], references: [id])
   order               Order?          @relation(fields: [orderId], references: [id])
   items               QuotationItem[]
 
+  @@unique([tenantId, quoteNumber])
+  @@index([tenantId, status])
   @@index([quoteNumber])
   @@index([status])
   @@index([createdAt])
@@ -838,7 +1039,8 @@ enum InvoiceType {
 
 model Invoice {
   id              String        @id @default(cuid())
-  invoiceNumber   String        @unique // e.g. "INV-858000"
+  tenantId        String?
+  invoiceNumber   String        // e.g. "INV-858000"
   type            InvoiceType   @default(STANDARD)
   status          InvoiceStatus @default(ISSUED)
   issuedAt        DateTime      @default(now())
@@ -880,8 +1082,11 @@ model Invoice {
   createdAt       DateTime      @default(now())
   updatedAt       DateTime      @updatedAt
 
+  tenant          Tenant?       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   items           InvoiceItem[]
 
+  @@unique([tenantId, invoiceNumber])
+  @@index([tenantId, status])
   @@index([invoiceNumber])
   @@index([status])
   @@index([issuedAt])
@@ -938,7 +1143,8 @@ enum PayrollStatus {
 
 model Employee {
   id              String            @id @default(cuid())
-  empId           String            @unique // e.g. "001", "002", "W04"
+  tenantId        String?
+  empId           String            // e.g. "001", "002", "W04"
   name            String
   phone           String?
   email           String?
@@ -953,10 +1159,13 @@ model Employee {
   createdAt       DateTime          @default(now())
   updatedAt       DateTime          @updatedAt
 
+  tenant          Tenant?           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   attendances     AttendanceRecord[]
   advances        SalaryAdvance[]
   payrollItems    PayrollRecord[]
 
+  @@unique([tenantId, empId])
+  @@index([tenantId, status])
   @@index([empId])
   @@index([status])
 }

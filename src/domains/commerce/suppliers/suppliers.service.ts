@@ -326,7 +326,7 @@ export class SuppliersService {
 
     // 4. Create Supplier Bill in Ledger (AP)
     const dueDate = new Date(Date.now() + (po.supplier.creditDays || 30) * 86400000);
-    const existingBill = await this.prisma.supplierBill.findUnique({
+    const existingBill = await this.prisma.supplierBill.findFirst({
       where: { billNumber: `BILL-${po.poNumber}` },
     });
 

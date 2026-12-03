@@ -8,7 +8,7 @@ import {
   Param,
   Query,
 } from "@nestjs/common";
-import { ApiTags, ApiOperation } from "@nestjs/swagger";
+import { ApiTags, ApiOperation, ApiBearerAuth } from "@nestjs/swagger";
 import {
   HrmService,
   CreateEmployeeDto,
@@ -16,9 +16,9 @@ import {
   BatchAttendanceDto,
   CreateAdvanceDto,
 } from "./hrm.service";
-import { Public } from "@/common/decorators/roles.decorator";
 
 @ApiTags("HRM")
+@ApiBearerAuth()
 @Controller("hrm")
 export class HrmController {
   constructor(private readonly hrmService: HrmService) {}
@@ -26,7 +26,6 @@ export class HrmController {
   // ==========================================
   // EMPLOYEES CRUD
   // ==========================================
-  @Public()
   @Get("employees")
   @ApiOperation({ summary: "List all employees with search and status filter" })
   async getEmployees(
@@ -36,21 +35,18 @@ export class HrmController {
     return this.hrmService.getEmployees(search, status);
   }
 
-  @Public()
   @Get("employees/:id")
   @ApiOperation({ summary: "Get single employee details with attendance and advances" })
   async getEmployeeById(@Param("id") id: string) {
     return this.hrmService.getEmployeeById(id);
   }
 
-  @Public()
   @Post("employees")
   @ApiOperation({ summary: "Register new employee" })
   async createEmployee(@Body() dto: CreateEmployeeDto) {
     return this.hrmService.createEmployee(dto);
   }
 
-  @Public()
   @Put("employees/:id")
   @ApiOperation({ summary: "Update existing employee details" })
   async updateEmployee(
@@ -60,7 +56,6 @@ export class HrmController {
     return this.hrmService.updateEmployee(id, dto);
   }
 
-  @Public()
   @Delete("employees/:id")
   @ApiOperation({ summary: "Delete employee" })
   async deleteEmployee(@Param("id") id: string) {
@@ -70,21 +65,18 @@ export class HrmController {
   // ==========================================
   // ATTENDANCE
   // ==========================================
-  @Public()
   @Get("attendance")
   @ApiOperation({ summary: "Get daily attendance records by date" })
   async getDailyAttendance(@Query("date") date?: string) {
     return this.hrmService.getDailyAttendance(date);
   }
 
-  @Public()
   @Post("attendance/batch")
   @ApiOperation({ summary: "Save or update batch daily attendance" })
   async saveBatchAttendance(@Body() dto: BatchAttendanceDto) {
     return this.hrmService.saveBatchAttendance(dto);
   }
 
-  @Public()
   @Get("attendance/monthly-report")
   @ApiOperation({ summary: "Get monthly attendance summary report" })
   async getMonthlyAttendanceReport(
@@ -99,21 +91,18 @@ export class HrmController {
   // ==========================================
   // SALARY ADVANCES
   // ==========================================
-  @Public()
   @Get("advances")
   @ApiOperation({ summary: "Get salary advances log" })
   async getAdvances(@Query("month") month?: string) {
     return this.hrmService.getAdvances(month);
   }
 
-  @Public()
   @Post("advances")
   @ApiOperation({ summary: "Log new salary advance and disburse" })
   async logSalaryAdvance(@Body() dto: CreateAdvanceDto) {
     return this.hrmService.logSalaryAdvance(dto);
   }
 
-  @Public()
   @Delete("advances/:id")
   @ApiOperation({ summary: "Delete salary advance entry" })
   async deleteSalaryAdvance(@Param("id") id: string) {
@@ -123,7 +112,6 @@ export class HrmController {
   // ==========================================
   // MONTHLY SALARY SHEET & PAYROLL
   // ==========================================
-  @Public()
   @Get("payroll/sheet")
   @ApiOperation({ summary: "Get monthly salary sheet with advances and attendance deductions" })
   async getMonthlySalarySheet(
@@ -135,7 +123,6 @@ export class HrmController {
     return this.hrmService.getMonthlySalarySheet(m, y);
   }
 
-  @Public()
   @Post("payroll/sheet/status")
   @ApiOperation({ summary: "Update payroll status (Open, Approved, Paid)" })
   async updatePayrollStatus(
@@ -151,7 +138,6 @@ export class HrmController {
     return this.hrmService.updatePayrollStatus(dto);
   }
 
-  @Public()
   @Get("status")
   @ApiOperation({ summary: "HRM Module status" })
   async getStatus() {

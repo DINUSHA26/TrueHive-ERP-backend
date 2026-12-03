@@ -1,21 +1,19 @@
 import { Controller, Get, Post, Body } from "@nestjs/common";
-import { ApiTags, ApiOperation } from "@nestjs/swagger";
+import { ApiTags, ApiOperation, ApiBearerAuth } from "@nestjs/swagger";
 import { SuppliersService } from "./suppliers.service";
-import { Public } from "@/common/decorators/roles.decorator";
 
 @ApiTags("Commerce")
+@ApiBearerAuth()
 @Controller("suppliers")
 export class SuppliersController {
   constructor(private readonly suppliersService: SuppliersService) {}
 
-  @Public()
   @Get()
   @ApiOperation({ summary: "Get suppliers, purchase orders, products, and ingredients" })
   async getSuppliers() {
     return this.suppliersService.getSuppliersData();
   }
 
-  @Public()
   @Post()
   @ApiOperation({ summary: "Handle Supplier & Purchase Order actions" })
   async handleSupplierAction(@Body() body: any) {

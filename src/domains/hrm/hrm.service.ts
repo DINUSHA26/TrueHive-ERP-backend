@@ -151,7 +151,7 @@ export class HrmService {
     }
 
     // Check duplicate empId
-    const existing = await this.prisma.employee.findUnique({ where: { empId } });
+    const existing = await this.prisma.employee.findFirst({ where: { empId } });
     if (existing) {
       throw new BadRequestException(`Employee ID '${empId}' is already in use`);
     }
@@ -181,7 +181,7 @@ export class HrmService {
     if (!existing) throw new NotFoundException("Employee not found");
 
     if (dto.empId && dto.empId !== existing.empId) {
-      const duplicate = await this.prisma.employee.findUnique({ where: { empId: dto.empId } });
+      const duplicate = await this.prisma.employee.findFirst({ where: { empId: dto.empId } });
       if (duplicate) throw new BadRequestException(`Employee ID '${dto.empId}' already exists`);
     }
 

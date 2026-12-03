@@ -1,6 +1,7 @@
 import { NestFactory } from "@nestjs/core";
 import { AppModule } from "./app.module";
 import { ValidationPipe, Logger } from "@nestjs/common";
+import { IoAdapter } from "@nestjs/platform-socket.io";
 import { DocumentBuilder, SwaggerModule } from "@nestjs/swagger";
 import { json, urlencoded } from "express";
 // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -13,6 +14,8 @@ async function bootstrap() {
       origin: [
         "http://localhost:3000",
         "http://localhost:3001",
+        "https://truehive.lk",
+        "https://www.truehive.lk",
         "https://mybussiness.vercel.app",
         /\.vercel\.app$/,
         /\.amplifyapp\.com$/,
@@ -22,6 +25,9 @@ async function bootstrap() {
       allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With", "x-admin-key"],
     },
   });
+
+  // Explicit Socket.IO WebSocket Adapter for real-time CRM chat & POS stock sync
+  app.useWebSocketAdapter(new IoAdapter(app));
 
   // Global Prefix (excluding root '/' for Lightsail / Load Balancer health checks)
   app.setGlobalPrefix("api/v1", {

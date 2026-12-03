@@ -21,30 +21,7 @@ export class MarketingService {
       return dbCampaigns;
     }
 
-    return [
-      {
-        id: "camp-001",
-        name: "Avurudu Special Promo 2026",
-        channel: "WHATSAPP_BROADCAST",
-        targetSegment: "ALL_CUSTOMERS",
-        messageTemplate: "Special seasonal discounts available on all TrueHive catalog products!",
-        totalRecipients: 1420,
-        sentCount: 1395,
-        status: "COMPLETED",
-        createdAt: new Date(),
-      },
-      {
-        id: "camp-002",
-        name: "VIP Customer Loyalty Reward",
-        channel: "WHATSAPP_BROADCAST",
-        targetSegment: "HIGH_INTENT",
-        messageTemplate: "Exclusive loyalty points bonus for our valued enterprise partners.",
-        totalRecipients: 350,
-        sentCount: 348,
-        status: "COMPLETED",
-        createdAt: new Date(),
-      },
-    ];
+    return [];
   }
 
   async createBroadcast(data: any) {

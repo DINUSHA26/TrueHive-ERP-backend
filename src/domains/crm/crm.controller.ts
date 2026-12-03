@@ -1,14 +1,13 @@
-import { Controller, Get, Post, Query, Body, UseGuards } from "@nestjs/common";
+import { Controller, Get, Post, Query, Body } from "@nestjs/common";
 import { ApiTags, ApiOperation, ApiBearerAuth } from "@nestjs/swagger";
 import { CrmService } from "./crm.service";
-import { Public } from "@/common/decorators/roles.decorator";
 
 @ApiTags("CRM")
+@ApiBearerAuth()
 @Controller("crm")
 export class CrmController {
   constructor(private readonly crmService: CrmService) {}
 
-  @Public() // Allow dashboard queries seamlessly
   @Get()
   @ApiOperation({ summary: "Get CRM views (chats, leads, customers, deals)" })
   async getView(@Query("view") view?: string) {
@@ -51,7 +50,6 @@ export class CrmController {
     };
   }
 
-  @Public()
   @Post()
   @ApiOperation({ summary: "Execute CRM actions" })
   async handleAction(@Body() body: any) {

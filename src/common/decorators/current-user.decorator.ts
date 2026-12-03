@@ -5,6 +5,7 @@ export interface CurrentUserData {
   email: string;
   name: string;
   role: string;
+  tenantId?: string | null;
 }
 
 export const CurrentUser = createParamDecorator(
@@ -12,5 +13,12 @@ export const CurrentUser = createParamDecorator(
     const request = ctx.switchToHttp().getRequest();
     const user = request.user as CurrentUserData;
     return data ? user?.[data] : user;
+  }
+);
+
+export const CurrentTenantId = createParamDecorator(
+  (_data: unknown, ctx: ExecutionContext): string | null => {
+    const request = ctx.switchToHttp().getRequest();
+    return request.user?.tenantId || request.tenant?.id || null;
   }
 );

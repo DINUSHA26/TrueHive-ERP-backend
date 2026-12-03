@@ -7,16 +7,15 @@ import {
   BadRequestException,
 } from "@nestjs/common";
 import { FileInterceptor } from "@nestjs/platform-express";
-import { ApiTags, ApiOperation, ApiConsumes } from "@nestjs/swagger";
+import { ApiTags, ApiOperation, ApiConsumes, ApiBearerAuth } from "@nestjs/swagger";
 import { StorageService } from "./storage.service";
-import { Public } from "@/common/decorators/roles.decorator";
 
 @ApiTags("Storage")
+@ApiBearerAuth()
 @Controller("upload")
 export class UploadController {
   constructor(private readonly storageService: StorageService) {}
 
-  @Public()
   @Post()
   @UseInterceptors(FileInterceptor("file"))
   @ApiConsumes("multipart/form-data")

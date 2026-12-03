@@ -317,9 +317,15 @@ export class CrmService {
    * Mark Chat as Read
    */
   async markAsRead(chatId?: string, phone?: string) {
-    const whereClause = chatId ? { id: String(chatId) } : { whatsappPhone: String(phone) };
+    const existing = await this.prisma.chatRoom.findFirst({
+      where: chatId ? { id: String(chatId) } : { whatsappPhone: String(phone) },
+    });
+    if (!existing) {
+      return null;
+    }
+
     const updated = await this.prisma.chatRoom.update({
-      where: whereClause,
+      where: { id: existing.id },
       data: { unreadCount: 0 },
     });
 
@@ -343,7 +349,7 @@ export class CrmService {
     return this.whatsapp.processInboundMessage({
       customerPhone: data.phone || "+94771234567",
       customerName: data.customerName || "Test Customer",
-      messageText: data.message || "Hello TrueHive",
+      messageText: data.message || "Hello! I would like to know about your products.",
       waMessageId: `wamid.sim-${Date.now()}`,
       messageType: data.messageType || "TEXT",
     });

@@ -1,6 +1,6 @@
 import { Module } from "@nestjs/common";
 import { ConfigModule } from "@nestjs/config";
-import { APP_FILTER } from "@nestjs/core";
+import { APP_FILTER, APP_GUARD, APP_INTERCEPTOR } from "@nestjs/core";
 import { AppController } from "./app.controller";
 
 // Infrastructure
@@ -21,6 +21,9 @@ import { CreditModule } from "./domains/credit/credit.module";
 
 // Common
 import { AllExceptionsFilter } from "./common/filters/http-exception.filter";
+import { JwtAuthGuard } from "./common/guards/jwt-auth.guard";
+import { RolesGuard } from "./common/guards/roles.guard";
+import { TenantContextInterceptor } from "./common/context/tenant-context.interceptor";
 
 @Module({
   imports: [
@@ -51,6 +54,18 @@ import { AllExceptionsFilter } from "./common/filters/http-exception.filter";
     {
       provide: APP_FILTER,
       useClass: AllExceptionsFilter,
+    },
+    {
+      provide: APP_GUARD,
+      useClass: JwtAuthGuard,
+    },
+    {
+      provide: APP_GUARD,
+      useClass: RolesGuard,
+    },
+    {
+      provide: APP_INTERCEPTOR,
+      useClass: TenantContextInterceptor,
     },
   ],
 })

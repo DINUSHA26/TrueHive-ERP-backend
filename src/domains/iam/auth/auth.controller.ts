@@ -3,7 +3,9 @@ import { ApiTags, ApiOperation } from "@nestjs/swagger";
 import { Response, Request } from "express";
 import { AuthService } from "./auth.service";
 import { LoginDto } from "./dto/login.dto";
+import { RegisterTenantDto } from "./dto/register.dto";
 import { Public } from "@/common/decorators/roles.decorator";
+import { CurrentUser } from "@/common/decorators/current-user.decorator";
 import * as jwt from "jsonwebtoken";
 
 @ApiTags("IAM")
@@ -14,24 +16,45 @@ export class AuthController {
 
   constructor(private readonly authService: AuthService) {}
 
-  @Public()
-  @Post("login")
-  @ApiOperation({ summary: "User authentication & JWT token generation" })
-  async login(@Body() loginDto: LoginDto, @Res({ passthrough: true }) res: Response) {
-    const result = await this.authService.login(loginDto);
-
+  private setSessionCookies(res: Response, token: string) {
     const cookieOptions = {
       httpOnly: true,
       secure: process.env.NODE_ENV === "production",
       sameSite: (process.env.NODE_ENV === "production" ? "none" : "lax") as any,
-      maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
+      maxAge: 7 * 24 * 60 * 60 * 1000,
       path: "/",
     };
+    res.cookie("truehive_token", token, cookieOptions);
+    res.cookie("truehive_auth_token", token, cookieOptions);
+  }
 
-    // Set cookies for both frontend session names
-    res.cookie("truehive_token", result.token, cookieOptions);
-    res.cookie("truehive_auth_token", result.token, cookieOptions);
+  @Public()
+  @Get("workspaces")
+  @ApiOperation({ summary: "List authorized TrueHive & HumanTec workspace registration status" })
+  async getWorkspaces() {
+    return this.authService.getAllowedWorkspacesStatus();
+  }
 
+  @Public()
+  @Post("register")
+  @ApiOperation({
+    summary: "Claim an authorized workspace (strictly TrueHive or HumanTec only)",
+  })
+  async register(
+    @Body() registerDto: RegisterTenantDto,
+    @Res({ passthrough: true }) res: Response
+  ) {
+    const result = await this.authService.registerWorkspace(registerDto);
+    this.setSessionCookies(res, result.token);
+    return result;
+  }
+
+  @Public()
+  @Post("login")
+  @ApiOperation({ summary: "User authentication & tenant-scoped JWT token generation" })
+  async login(@Body() loginDto: LoginDto, @Res({ passthrough: true }) res: Response) {
+    const result = await this.authService.login(loginDto);
+    this.setSessionCookies(res, result.token);
     return result;
   }
 
@@ -39,14 +62,20 @@ export class AuthController {
   @Post("logout")
   @ApiOperation({ summary: "Clear auth cookie session" })
   async logout(@Res({ passthrough: true }) res: Response) {
-    res.clearCookie("truehive_token", { path: "/" });
-    res.clearCookie("truehive_auth_token", { path: "/" });
+    const clearOptions = {
+      httpOnly: true,
+      secure: process.env.NODE_ENV === "production",
+      sameSite: (process.env.NODE_ENV === "production" ? "none" : "lax") as any,
+      path: "/",
+    };
+    res.clearCookie("truehive_token", clearOptions);
+    res.clearCookie("truehive_auth_token", clearOptions);
     return { success: true, message: "Logged out successfully" };
   }
 
   @Public()
   @Get("me")
-  @ApiOperation({ summary: "Get current authenticated profile & permissions" })
+  @ApiOperation({ summary: "Get current authenticated profile, tenant & permissions" })
   async getProfile(@Req() req: Request) {
     const authHeader = req.headers.authorization;
     const cookieToken =
@@ -61,25 +90,33 @@ export class AuthController {
     }
 
     if (!token) {
-      return { authenticated: false, user: null };
+      return { authenticated: false, user: null, tenant: null };
     }
 
     try {
       const verifyFn = (jwt as any).verify || (jwt as any).default?.verify;
       const decoded = verifyFn(token, this.jwtSecret) as any;
-      const fullUser = await this.authService.validateUserById(decoded.id || decoded.sub);
+      if (!decoded.tenantId && decoded.role !== "PLATFORM_SUPER_ADMIN") {
+        return { authenticated: false, user: null, tenant: null };
+      }
+      const fullProfile = await this.authService.validateUserById(decoded.id || decoded.sub);
+      const { tenant, ...userFields } = fullProfile;
       return {
         authenticated: true,
-        user: {
-          id: fullUser.id,
-          name: fullUser.name,
-          email: fullUser.email,
-          role: fullUser.role,
-          permissions: fullUser.permissions,
-        },
+        user: userFields,
+        tenant,
       };
     } catch {
-      return { authenticated: false, user: null };
+      return { authenticated: false, user: null, tenant: null };
     }
+  }
+
+  @Post("change-password")
+  @ApiOperation({ summary: "Update logged-in user's password" })
+  async changePassword(
+    @CurrentUser() user: { id: string },
+    @Body() body: { currentPassword?: string; newPassword: string }
+  ) {
+    return this.authService.changePassword(user?.id, body);
   }
 }

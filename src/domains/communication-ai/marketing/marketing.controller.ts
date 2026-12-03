@@ -1,14 +1,13 @@
 import { Controller, Get, Post, Body } from "@nestjs/common";
-import { ApiTags, ApiOperation } from "@nestjs/swagger";
+import { ApiTags, ApiOperation, ApiBearerAuth } from "@nestjs/swagger";
 import { MarketingService } from "./marketing.service";
-import { Public } from "@/common/decorators/roles.decorator";
 
 @ApiTags("Communication & AI")
+@ApiBearerAuth()
 @Controller("marketing")
 export class MarketingController {
   constructor(private readonly marketingService: MarketingService) {}
 
-  @Public()
   @Get()
   @ApiOperation({ summary: "List marketing campaigns" })
   async getMarketing() {
@@ -16,7 +15,6 @@ export class MarketingController {
     return { success: true, campaigns };
   }
 
-  @Public()
   @Get("campaigns")
   @ApiOperation({ summary: "List active marketing campaigns" })
   async getCampaigns() {
@@ -24,7 +22,6 @@ export class MarketingController {
     return { success: true, campaigns };
   }
 
-  @Public()
   @Post()
   @ApiOperation({ summary: "Dispatch marketing broadcast or handle marketing action" })
   async handleMarketingAction(@Body() body: any) {
@@ -34,7 +31,6 @@ export class MarketingController {
     return this.marketingService.createBroadcast(body);
   }
 
-  @Public()
   @Post("sync-zoho")
   @ApiOperation({ summary: "Sync CRM leads with Zoho Campaigns" })
   async syncZoho() {

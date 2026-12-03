@@ -27,130 +27,31 @@ export class FinanceService {
    */
   async ensureDefaultData() {
     try {
-      // 1. Ensure Financial Accounts
+      // Initialize clean Main Cash Drawer account ONLY if tenant has zero accounts
       const accountCount = await this.prisma.financialAccount.count();
       if (accountCount === 0) {
-        await this.prisma.financialAccount.createMany({
-          data: [
-            {
-              name: "Main Cash Drawer (POS Till)",
-              type: "CASH_DRAWER",
-              balance: 35930,
-              accountNumber: "ACC-TILL-01",
-            },
-            {
-              name: "Commercial Bank Corporate Account",
-              type: "BANK_ACCOUNT",
-              balance: 245000,
-              accountNumber: "8001294821",
-              bankName: "Commercial Bank of Ceylon",
-            },
-            {
-              name: "Courier / COD Clearing Wallet",
-              type: "COD_WALLET",
-              balance: 15400,
-              accountNumber: "COD-PRONT-01",
-            },
-          ],
+        await this.prisma.financialAccount.create({
+          data: {
+            name: "Main Cash Drawer",
+            type: "CASH_DRAWER",
+            balance: 0,
+            accountNumber: "ACC-TILL-01",
+          },
         });
       }
 
-      // 2. Ensure Default Petty Cash Fund
+      // Initialize clean empty Petty Cash Fund ONLY if tenant has zero funds
       const fundCount = await this.prisma.pettyCashFund.count();
       if (fundCount === 0) {
-        const defaultFund = await this.prisma.pettyCashFund.create({
+        await this.prisma.pettyCashFund.create({
           data: {
             name: "Head Office Petty Cash",
             branch: "Head Office",
-            custodian: "Dinusha (Finance Custodian)",
+            custodian: "Workspace Admin",
             currency: "LKR",
             floatLimit: 10000,
             voucherLimit: 3000,
-            currentBalance: 6500, // Rs. 10,000 float - Rs. 3,500 spent
-          },
-        });
-
-        // Seed Sample Vouchers from Page 9 of PDF
-        await this.prisma.pettyCashVoucher.createMany({
-          data: [
-            {
-              voucherCode: "PC-001",
-              fundId: defaultFund.id,
-              category: "Stationery",
-              amount: 500,
-              payee: "Atlas Stationery Store",
-              purpose: "Office pens, registers and paper slips",
-              status: "PAID",
-              requestedBy: "Office Staff",
-              approvedBy: "Dinusha (Finance)",
-              paidAt: new Date(Date.now() - 3600000 * 5),
-            },
-            {
-              voucherCode: "PC-002",
-              fundId: defaultFund.id,
-              category: "Refreshments & Food",
-              amount: 300,
-              payee: "Keells Super / Bakery",
-              purpose: "Tea and refreshments for visiting customer",
-              status: "PAID",
-              requestedBy: "Reception",
-              approvedBy: "Dinusha (Finance)",
-              paidAt: new Date(Date.now() - 3600000 * 4),
-            },
-            {
-              voucherCode: "PC-003",
-              fundId: defaultFund.id,
-              category: "Transport & Courier",
-              amount: 1200,
-              payee: "Three-Wheel Dispatch",
-              purpose: "Urgent ingredient sample delivery to customer",
-              status: "PAID",
-              requestedBy: "Logistics",
-              approvedBy: "Dinusha (Finance)",
-              paidAt: new Date(Date.now() - 3600000 * 3),
-            },
-            {
-              voucherCode: "PC-004",
-              fundId: defaultFund.id,
-              category: "Printing & Supplies",
-              amount: 500,
-              payee: "Quick Print Solutions",
-              purpose: "Product catalog copies and price list printing",
-              status: "PAID",
-              requestedBy: "Sales Team",
-              approvedBy: "Dinusha (Finance)",
-              paidAt: new Date(Date.now() - 3600000 * 2),
-            },
-            {
-              voucherCode: "PC-005",
-              fundId: defaultFund.id,
-              category: "Cleaning & Maintenance",
-              amount: 1000,
-              payee: "CleanCo Supplies",
-              purpose: "Floor cleaner, sanitizers and trash bags",
-              status: "PAID",
-              requestedBy: "Facility Staff",
-              approvedBy: "Dinusha (Finance)",
-              paidAt: new Date(Date.now() - 3600000 * 1),
-            },
-          ],
-        });
-
-        // Seed Sample Cash Count
-        await this.prisma.pettyCashCount.create({
-          data: {
-            fundId: defaultFund.id,
-            expectedBalance: 6500,
-            countedBalance: 6500,
-            variance: 0,
-            denominations: {
-              note5000: 1, // 5000
-              note1000: 1, // 1000
-              note500: 1,  // 500
-            },
-            notes: "End-of-day physical count matches book balance perfectly.",
-            countedBy: "Dinusha (Custodian)",
-            status: "VERIFIED",
+            currentBalance: 0,
           },
         });
       }

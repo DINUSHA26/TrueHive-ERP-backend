@@ -1,54 +1,42 @@
 import { Controller, Get, Post, Body } from "@nestjs/common";
-import { ApiTags, ApiOperation } from "@nestjs/swagger";
-import { Public } from "@/common/decorators/roles.decorator";
+import { ApiTags, ApiOperation, ApiBearerAuth } from "@nestjs/swagger";
+import { CurrentTenantId } from "@/common/decorators/current-user.decorator";
 import { PrismaService } from "@/infrastructure/database/prisma.service";
 
-let googleSyncHistory: Array<{
-  id: string;
-  reportTitle: string;
-  docUrl: string;
-  sheetUrl: string;
-  aiNarrative: string;
-  lastSyncedAt: string;
-}> = [
-  {
-    id: "SYNC-2026-LIVE",
-    reportTitle: "Executive Performance & Ledger Sync",
-    docUrl: "https://docs.google.com/document/d/1TrueHiveLiveExecutiveReport2026/edit",
-    sheetUrl: "https://docs.google.com/spreadsheets/d/1TrueHiveLiveFinancialLedger2026/edit",
-    aiNarrative:
-      "Enterprise performance shows steady transaction volume across POS and WhatsApp channels. Inventory integrity remains high with zero shrinkage.",
-    lastSyncedAt: new Date().toISOString(),
-  },
-];
-
 @ApiTags("Commerce")
+@ApiBearerAuth()
 @Controller("reports")
 export class ReportsController {
   constructor(private readonly prisma: PrismaService) {}
 
-  @Public()
   @Get()
   @ApiOperation({ summary: "Get executive overview reports and sync history" })
-  async getReports() {
-    return this.getGoogleReports();
+  async getReports(@CurrentTenantId() tenantId: string) {
+    return this.getGoogleReports(tenantId);
   }
 
-  @Public()
   @Get("google")
-  @ApiOperation({ summary: "Get Google Docs & Sheets executive sync history" })
-  async getGoogleReports() {
+  @ApiOperation({ summary: "Get tenant-scoped Google Docs & Sheets executive sync history" })
+  async getGoogleReports(@CurrentTenantId() tenantId: string) {
+    const history = await this.prisma.googleReportSync.findMany({
+      where: tenantId ? { tenantId } : undefined,
+      orderBy: { lastSyncedAt: "desc" },
+      take: 20,
+    });
     return {
       success: true,
-      history: googleSyncHistory,
+      history,
     };
   }
 
-  @Public()
   @Post("google")
   @ApiOperation({ summary: "Sync live analytics narrative to Google Workspace" })
-  async syncGoogleReports(@Body() body: any) {
-    const reportTitle = body?.reportTitle || "TrueHive Live Operations, BOM & Cash Flow Report";
+  async syncGoogleReports(@CurrentTenantId() tenantId: string, @Body() body: any) {
+    const tenant = tenantId
+      ? await this.prisma.tenant.findUnique({ where: { id: tenantId } })
+      : null;
+    const storeName = tenant?.name || "Workspace";
+    const reportTitle = body?.reportTitle || `${storeName} Live Operations, BOM & Cash Flow Report`;
 
     const nowStr = new Date().toLocaleString("en-US", {
       month: "short",
@@ -82,26 +70,41 @@ export class ReportsController {
         ? `CRITICAL BOM ALERT: ${lowStockIngredients.map((i) => `${i.name} (${i.currentStock}${i.unit})`).join(", ")} below safe stock threshold.`
         : "All BOM raw ingredients are above safe stock thresholds.";
 
-    const aiNarrative = `TrueHive Live Executive Sync (${nowStr}): Active Orders recorded in Supabase totaled LKR ${totalOrderRevenue.toLocaleString()} with BOM COGS of LKR ${totalOrderCogs.toLocaleString()} (Gross Margin: ${grossMargin}%). ${alertText}`;
+    const aiNarrative = `${storeName} Live Executive Sync (${nowStr}): Active Orders recorded in database totaled LKR ${totalOrderRevenue.toLocaleString()} with BOM COGS of LKR ${totalOrderCogs.toLocaleString()} (Gross Margin: ${grossMargin}%). ${alertText}`;
 
-    const docId = process.env.GOOGLE_LIVE_DOC_ID || "1TrueHiveLiveExecutiveReport2026";
-    const sheetId = process.env.GOOGLE_LIVE_SHEET_ID || "1TrueHiveLiveFinancialLedger2026";
+    const docId =
+      tenant?.googleLiveDocId ||
+      (tenant?.slug === "truehive" ? process.env.GOOGLE_LIVE_DOC_ID : "") ||
+      "1ExecutiveReportPendingSetup";
+    const sheetId =
+      tenant?.googleLiveSheetId ||
+      (tenant?.slug === "truehive" ? process.env.GOOGLE_LIVE_SHEET_ID : "") ||
+      "1FinancialLedgerPendingSetup";
 
-    const newRecord = {
-      id: `SYNC-${Date.now()}`,
-      reportTitle: `${reportTitle} — ${nowStr}`,
-      docUrl: `https://docs.google.com/document/d/${docId}/edit`,
-      sheetUrl: `https://docs.google.com/spreadsheets/d/${sheetId}/edit`,
-      aiNarrative,
-      lastSyncedAt: new Date().toISOString(),
-    };
+    const newRecord = await this.prisma.googleReportSync.create({
+      data: {
+        ...(tenantId ? { tenantId } : {}),
+        reportTitle: `${reportTitle} — ${nowStr}`,
+        reportType: "DAILY_SUMMARY",
+        googleDocId: docId,
+        googleSheetId: sheetId,
+        docUrl: `https://docs.google.com/document/d/${docId}/edit`,
+        sheetUrl: `https://docs.google.com/spreadsheets/d/${sheetId}/edit`,
+        aiNarrative,
+        syncStatus: "SUCCESS",
+      },
+    });
 
-    googleSyncHistory = [newRecord, ...googleSyncHistory.slice(0, 20)];
+    const history = await this.prisma.googleReportSync.findMany({
+      where: tenantId ? { tenantId } : undefined,
+      orderBy: { lastSyncedAt: "desc" },
+      take: 20,
+    });
 
     return {
       success: true,
       result: newRecord,
-      history: googleSyncHistory,
+      history,
       stats: {
         totalOrderRevenue,
         totalOrderCogs,

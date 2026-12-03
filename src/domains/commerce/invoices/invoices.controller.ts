@@ -7,17 +7,16 @@ import {
   Body,
   Query,
 } from "@nestjs/common";
-import { ApiTags, ApiOperation } from "@nestjs/swagger";
+import { ApiTags, ApiOperation, ApiBearerAuth } from "@nestjs/swagger";
 import { InvoicesService } from "./invoices.service";
 import { CreateInvoiceDto, RecordInvoicePaymentDto, VoidInvoiceDto } from "./dto/create-invoice.dto";
-import { Public } from "@/common/decorators/roles.decorator";
 
 @ApiTags("Commerce")
+@ApiBearerAuth()
 @Controller("invoices")
 export class InvoicesController {
   constructor(private readonly invoicesService: InvoicesService) {}
 
-  @Public()
   @Get()
   @ApiOperation({ summary: "List all invoices with filters (search, date, month, range, status)" })
   async getInvoices(
@@ -38,14 +37,12 @@ export class InvoicesController {
     });
   }
 
-  @Public()
   @Get("stats")
   @ApiOperation({ summary: "Get aggregate invoice KPIs (Total Billed, Offers, Paid, Outstanding, Returns)" })
   async getInvoiceStats() {
     return this.invoicesService.getInvoiceStats();
   }
 
-  @Public()
   @Get("next-number")
   @ApiOperation({ summary: "Get next sequential invoice number (e.g. INV-858001)" })
   async getNextInvoiceNumber() {
@@ -53,21 +50,18 @@ export class InvoicesController {
     return { success: true, nextNumber };
   }
 
-  @Public()
   @Get(":id")
   @ApiOperation({ summary: "Get invoice details by ID or Invoice Number" })
   async getInvoiceById(@Param("id") id: string) {
     return this.invoicesService.getInvoiceById(id);
   }
 
-  @Public()
   @Post()
   @ApiOperation({ summary: "Create new custom or manual invoice" })
   async createInvoice(@Body() dto: CreateInvoiceDto) {
     return this.invoicesService.createInvoice(dto);
   }
 
-  @Public()
   @Post(":id/payments")
   @ApiOperation({ summary: "Record payment allocation against invoice" })
   async recordPayment(
@@ -77,7 +71,6 @@ export class InvoicesController {
     return this.invoicesService.recordPayment(id, dto);
   }
 
-  @Public()
   @Post(":id/void")
   @ApiOperation({ summary: "Controlled reversal (void) of invoice" })
   async voidInvoice(
@@ -87,7 +80,6 @@ export class InvoicesController {
     return this.invoicesService.voidInvoice(id, dto);
   }
 
-  @Public()
   @Post("sync-orders")
   @ApiOperation({ summary: "Sync orders into central invoice ledger" })
   async syncOrders() {
