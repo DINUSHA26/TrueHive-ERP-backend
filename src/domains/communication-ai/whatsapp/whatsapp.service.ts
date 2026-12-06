@@ -308,7 +308,7 @@ export class WhatsappService {
     const baseUrl = (options?.graphBaseUrl || this.defaultGraphBaseUrl).replace(/\/$/, "");
     const url = `${baseUrl}/${this.defaultApiVersion}/${encodeURIComponent(
       config.phoneNumberId
-    )}?fields=display_phone_number,verified_name,quality_rating,code_verification_status`;
+    )}?fields=display_phone_number,verified_name,quality_rating,code_verification_status,status,account_mode,webhook_configuration`;
 
     let res: Response;
     try {
@@ -341,11 +341,84 @@ export class WhatsappService {
       throw new BadRequestException(metaErr);
     }
 
+    // Automatically bind live central webhook URL via Meta override_callback_uri
+    // so incoming messages always route to this multi-tenant backend even if the
+    // Meta App-level callback URL still points to an older/different endpoint.
+    const centralWebhookUrl = this.getCentralWebhookUrl();
+    const verifyToken =
+      config.webhookVerifyToken ||
+      `th_verify_${crypto
+        .createHash("sha256")
+        .update(`${tenantId}:${process.env.ENCRYPTION_SECRET || process.env.JWT_SECRET || "saas"}`)
+        .digest("hex")
+        .slice(0, 24)}`;
+
+    let webhookSynced = false;
+    let webhookSyncError: string | null = null;
+    const isRealMetaGraph = baseUrl.includes("graph.facebook.com");
+
+    if (isRealMetaGraph) {
+      try {
+        if (config.wabaId) {
+          await fetch(
+            `${baseUrl}/${this.defaultApiVersion}/${encodeURIComponent(
+              config.wabaId
+            )}/subscribed_apps`,
+            {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${plainToken}`,
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({
+                override_callback_uri: centralWebhookUrl,
+                verify_token: verifyToken,
+              }),
+              signal: AbortSignal.timeout(8000),
+            }
+          ).catch(() => null);
+        }
+
+        const phoneHookRes = await fetch(
+          `${baseUrl}/${this.defaultApiVersion}/${encodeURIComponent(config.phoneNumberId)}`,
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${plainToken}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              webhook_configuration: {
+                override_callback_uri: centralWebhookUrl,
+                verify_token: verifyToken,
+              },
+            }),
+            signal: AbortSignal.timeout(8000),
+          }
+        );
+
+        if (phoneHookRes.ok) {
+          webhookSynced = true;
+        } else {
+          const hookErr: any = await phoneHookRes.json().catch(() => ({}));
+          webhookSyncError =
+            hookErr?.error?.message || `Webhook bind HTTP ${phoneHookRes.status}`;
+          this.logger.warn(
+            `Webhook override bind warning for tenant ${tenantId}: ${webhookSyncError}`
+          );
+        }
+      } catch (e: any) {
+        webhookSyncError = e.message;
+        this.logger.warn(`Webhook override bind failed for tenant ${tenantId}: ${e.message}`);
+      }
+    }
+
     const updated = await this.prisma.tenantWhatsAppConfig.update({
       where: { tenantId },
       data: {
         isConnected: true,
         lastVerifiedAt: new Date(),
+        webhookVerifyToken: verifyToken,
         displayPhoneNumber:
           data.display_phone_number || config.displayPhoneNumber || null,
         verifiedBusinessName:
@@ -377,6 +450,11 @@ export class WhatsappService {
       displayPhoneNumber: updated.displayPhoneNumber,
       verifiedBusinessName: updated.verifiedBusinessName,
       qualityRating: updated.qualityRating,
+      phoneStatus: data.status || null,
+      accountMode: data.account_mode || null,
+      webhookSynced,
+      webhookCallbackUrl: centralWebhookUrl,
+      webhookSyncError,
       lastVerifiedAt: updated.lastVerifiedAt,
       testMessageResult,
     };
