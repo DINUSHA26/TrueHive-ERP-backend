@@ -17,6 +17,7 @@ import {
   maskSecret,
 } from "@/common/crypto/token-cipher";
 import { AiAgentService } from "../ai-agent/ai-agent.service";
+import { StorageService } from "@/infrastructure/storage/storage.service";
 import { TenantStatus } from "@prisma/client";
 
 export interface SaveWhatsAppConfigDto {
@@ -64,7 +65,8 @@ export class WhatsappService {
     private readonly prisma: PrismaService,
     private readonly redis: RedisService,
     private readonly realtime: RealtimeService,
-    private readonly aiAgent: AiAgentService
+    private readonly aiAgent: AiAgentService,
+    private readonly storage: StorageService
   ) {}
 
   getCentralWebhookUrl(): string {
@@ -1052,7 +1054,7 @@ export class WhatsappService {
         `${creds.graphBaseUrl}/${this.defaultApiVersion}/${mediaId}`,
         {
           headers: { Authorization: `Bearer ${creds.accessToken}` },
-          signal: AbortSignal.timeout(3500),
+          signal: AbortSignal.timeout(8000),
         }
       );
       if (!metaRes.ok) return null;
@@ -1063,11 +1065,11 @@ export class WhatsappService {
 
       const binRes = await fetch(mediaUrl, {
         headers: { Authorization: `Bearer ${creds.accessToken}` },
-        signal: AbortSignal.timeout(4500),
+        signal: AbortSignal.timeout(12000),
       });
       if (!binRes.ok) return null;
       const arrayBuf = await binRes.arrayBuffer();
-      if (arrayBuf.byteLength > 2.5 * 1024 * 1024) return null;
+      if (arrayBuf.byteLength > 5 * 1024 * 1024) return null;
       const base64 = Buffer.from(arrayBuf).toString("base64");
       return {
         base64,
@@ -1337,6 +1339,24 @@ export class WhatsappService {
         });
       }
 
+      // Download voice note BEFORE checking tenantPaused/handover so staff in
+      // Human Handover mode can ALSO listen to customer voice notes in the Admin Panel!
+      let audioBinary: { base64: string; mimeType: string; dataUrl: string } | null = null;
+      let audioCloudUploadPromise: Promise<{ url: string; publicId: string } | null> =
+        Promise.resolve(null);
+      if (messageType === "AUDIO" && mediaId) {
+        audioBinary = await this.fetchWhatsAppMediaBinary(
+          mediaId,
+          resolvedTenantId,
+          graphBaseUrl
+        );
+        if (audioBinary?.base64) {
+          audioCloudUploadPromise = this.storage
+            .uploadAudio(audioBinary.base64, audioBinary.mimeType, "voice-notes")
+            .catch(() => null);
+        }
+      }
+
       const tenantPaused =
         !tenant ||
         tenant.status === TenantStatus.SUSPENDED ||
@@ -1344,6 +1364,17 @@ export class WhatsappService {
         !creds.isAiAutoReplyEnabled;
 
       if (!chatRoom.isAiActive || tenantPaused) {
+        let pausedMediaUrl: string | undefined;
+        if (messageType === "AUDIO") {
+          const uploaded = await audioCloudUploadPromise;
+          const playableUrl = uploaded?.url || audioBinary?.dataUrl;
+          pausedMediaUrl = uploaded?.url || undefined;
+          const label = "🎤 [Voice Message Received]";
+          combinedText = playableUrl
+            ? `📎 [AUDIO: Voice_Message.${uploaded?.url ? "mp3" : "ogg"}]\n${playableUrl}\n${label}`
+            : label;
+        }
+
         await this.prisma.chatMessage.create({
           data: {
             chatRoomId: chatRoom.id,
@@ -1352,6 +1383,7 @@ export class WhatsappService {
             senderType: "CUSTOMER",
             messageType,
             content: combinedText,
+            mediaUrl: pausedMediaUrl,
           },
         });
 
@@ -1363,6 +1395,7 @@ export class WhatsappService {
               phone: customerPhone,
               customerName,
               message: combinedText,
+              mediaUrl: pausedMediaUrl,
               direction: "INBOUND",
               isAiActive: chatRoom.isAiActive,
               aiBlockedReason: !chatRoom.isAiActive
@@ -1381,16 +1414,6 @@ export class WhatsappService {
         };
       }
 
-      // Download voice note if AUDIO
-      let audioBinary: { base64: string; mimeType: string; dataUrl: string } | null = null;
-      if (messageType === "AUDIO" && mediaId) {
-        audioBinary = await this.fetchWhatsAppMediaBinary(
-          mediaId,
-          resolvedTenantId,
-          graphBaseUrl
-        );
-      }
-
       this.realtime
         .broadcastChat(
           "ai-typing",
@@ -1399,22 +1422,28 @@ export class WhatsappService {
         )
         .catch(() => {});
 
-      const aiResult = await this.aiAgent.runAgenticLoop({
-        tenantId: resolvedTenantId,
-        customerPhone,
-        customerName,
-        incomingMessage: combinedText,
-        messageType,
-        audioBase64: audioBinary?.base64,
-        audioMimeType: audioBinary?.mimeType,
-      });
+      const [aiResult, uploadedAudio] = await Promise.all([
+        this.aiAgent.runAgenticLoop({
+          tenantId: resolvedTenantId,
+          customerPhone,
+          customerName,
+          incomingMessage: combinedText,
+          messageType,
+          audioBase64: audioBinary?.base64,
+          audioMimeType: audioBinary?.mimeType,
+        }),
+        audioCloudUploadPromise,
+      ]);
 
+      let inboundMediaUrl: string | undefined;
       if (messageType === "AUDIO") {
         const transcriptLabel = aiResult.voiceTranscript
           ? `🎤 "${aiResult.voiceTranscript}"`
           : "🎤 [Voice Message Received]";
-        combinedText = audioBinary?.dataUrl
-          ? `📎 [AUDIO: Voice_Message.ogg]\n${audioBinary.dataUrl}\n${transcriptLabel}`
+        const playableUrl = uploadedAudio?.url || audioBinary?.dataUrl;
+        inboundMediaUrl = uploadedAudio?.url || undefined;
+        combinedText = playableUrl
+          ? `📎 [AUDIO: Voice_Message.${uploadedAudio?.url ? "mp3" : "ogg"}]\n${playableUrl}\n${transcriptLabel}`
           : transcriptLabel;
       }
 
@@ -1426,6 +1455,7 @@ export class WhatsappService {
           senderType: "CUSTOMER",
           messageType,
           content: combinedText,
+          mediaUrl: inboundMediaUrl,
         },
       });
 
@@ -1437,6 +1467,7 @@ export class WhatsappService {
             phone: customerPhone,
             customerName,
             message: combinedText,
+            mediaUrl: inboundMediaUrl,
             direction: "INBOUND",
             isAiActive: chatRoom.isAiActive,
           },

@@ -313,17 +313,69 @@ export class AiAgentService {
     return undefined;
   }
 
+  private matchTenantProductByQuery<
+    T extends { name: string; sku: string; description?: string | null }
+  >(queryText: string, products: T[]): T | null {
+    if (!queryText || !products.length) return null;
+    const stopWords = new Set([
+      "can", "you", "send", "me", "the", "a", "an", "for", "of", "to", "in", "on", "is", "are",
+      "this", "that", "it", "please", "pls", "plz", "want", "need", "show", "give", "tell", "about",
+      "photo", "photos", "pic", "pics", "picture", "pictures", "image", "images", "price", "cost",
+      "details", "info", "information", "product", "products", "item", "items", "buy", "order",
+      "have", "do", "what", "which", "how", "much", "available", "stock",
+      "mata", "eka", "ekak", "kiyada", "ewanna", "denna", "ganna", "one", "ona", "oni", "monada",
+      "thiyenne", "thiyenawada", "wisthara", "gana", "gena", "poddak", "tikak", "photoekak",
+      "මට", "එක", "එකක්", "කීයද", "එවන්න", "දෙන්න", "ගන්න", "ඕනෙ", "ඕන", "විස්තර", "ෆොටෝ",
+    ]);
+
+    const tokens = queryText
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}\s-]/gu, " ")
+      .split(/\s+/)
+      .filter((t) => t.length >= 2 && !stopWords.has(t));
+
+    if (tokens.length === 0) return null;
+
+    let best: T | null = null;
+    let bestScore = 0;
+
+    for (const p of products) {
+      const nameLower = (p.name || "").toLowerCase();
+      const skuLower = (p.sku || "").toLowerCase();
+      const descLower = (p.description || "").toLowerCase();
+      let score = 0;
+
+      for (const tok of tokens) {
+        if (skuLower === tok) score += 10;
+        else if (nameLower.includes(tok)) score += tok.length >= 4 ? 5 : 3;
+        else if (descLower.includes(tok)) score += 1;
+      }
+
+      if (score > bestScore) {
+        bestScore = score;
+        best = p;
+      }
+    }
+
+    return bestScore >= 3 ? best : null;
+  }
+
   public async transcribeVoiceNote(
     audioBase64: string,
-    audioMimeType = "audio/ogg"
+    audioMimeType = "audio/ogg",
+    productHints: string[] = []
   ): Promise<{ transcript: string; detectedLang: DetectedLanguage } | null> {
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey || !audioBase64) return null;
 
     const cleanMime = (audioMimeType || "audio/ogg").split(";")[0].trim();
     const models = ["gemini-3.5-flash-lite", "gemini-flash-lite-latest", "gemini-3-flash-preview"];
+    const hintsLine =
+      productHints.length > 0
+        ? `\nStore product names for accurate spelling if mentioned: ${productHints.slice(0, 15).join(", ")}.`
+        : "";
 
-    const callAudioModel = async (model: string) => {
+    const callAudioModel = async (model: string, timeoutMs: number) => {
       const res = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
         {
@@ -336,9 +388,9 @@ export class AiAgentService {
                 parts: [
                   { inlineData: { mimeType: cleanMime, data: audioBase64 } },
                   {
-                    text: `Listen carefully to this WhatsApp customer voice message.
+                    text: `Listen carefully to this WhatsApp customer voice message.${hintsLine}
 1. Identify the spoken language: SINHALA, TAMIL, or ENGLISH.
-2. Transcribe what the customer is saying into text.
+2. Transcribe accurately what the customer is saying into clean text (if Sinhala, transcribe in Sinhala script; if English, transcribe in English; if Tamil, transcribe in Tamil script).
 Respond ONLY in this exact format:
 LANG: <SINHALA|ENGLISH|TAMIL>
 TEXT: <transcribed text>`,
@@ -346,15 +398,16 @@ TEXT: <transcribed text>`,
                 ],
               },
             ],
-            generationConfig: { temperature: 0.1, maxOutputTokens: 250 },
+            generationConfig: { temperature: 0.1, maxOutputTokens: 350 },
           }),
-          signal: AbortSignal.timeout(5500),
+          signal: AbortSignal.timeout(timeoutMs),
         }
       );
 
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data: any = await res.json();
       const rawText = (data?.candidates?.[0]?.content?.parts || [])
+        .filter((p: any) => typeof p.text === "string" && !p.thought)
         .map((p: any) => p.text || "")
         .join("\n")
         .trim();
@@ -377,10 +430,10 @@ TEXT: <transcribed text>`,
     };
 
     try {
-      return await Promise.any(models.slice(0, 2).map((m) => callAudioModel(m)));
+      return await Promise.any(models.slice(0, 2).map((m) => callAudioModel(m, 12000)));
     } catch {
       try {
-        return await callAudioModel(models[2]);
+        return await callAudioModel(models[2], 15000);
       } catch (e: any) {
         this.logger.warn(`Voice note transcription failed: ${e.message}`);
         return null;
@@ -416,7 +469,7 @@ TEXT: <transcribed text>`,
 
     const products = await this.prisma.product.findMany({
       where: { isActive: true },
-      take: 8,
+      take: 20,
       orderBy: { updatedAt: "desc" },
     });
 
@@ -429,7 +482,36 @@ TEXT: <transcribed text>`,
       };
     }
 
+    // If the customer asked about a specific product (e.g. "AI scanner photo"), return THAT product!
+    const matchedProduct = this.matchTenantProductByQuery(incomingText, products);
+    if (matchedProduct) {
+      const matchedImg = this.getOfficialProductImageUrl(
+        matchedProduct.name,
+        matchedProduct.imageUrl,
+        false
+      );
+      const stockLabel = matchedProduct.currentStock > 0 ? "In Stock ✅" : "Out of Stock ❌";
+      const descSnippet = matchedProduct.description
+        ? `\n\n${matchedProduct.description.slice(0, 260)}`
+        : "";
+      return {
+        replyText: useSinhala
+          ? `✨ *${matchedProduct.name}*\n\n💰 *මිල:* ${currency} ${matchedProduct.sellingPrice.toLocaleString()}\n📦 *තත්ත්වය:* ${stockLabel}${descSnippet}\n\nමෙය ඇණවුම් කිරීමට කැමතිද? 😊`
+          : `✨ *${matchedProduct.name}*\n\n💰 *Price:* ${currency} ${matchedProduct.sellingPrice.toLocaleString()}\n📦 *Status:* ${stockLabel}${descSnippet}\n\nWould you like to place an order for this? 😊`,
+        mediaCard: matchedImg
+          ? {
+              name: matchedProduct.name,
+              sku: matchedProduct.sku,
+              imageUrl: matchedImg,
+              caption: `${matchedProduct.name} | ${currency} ${matchedProduct.sellingPrice.toLocaleString()}`,
+            }
+          : undefined,
+        tools: [`product_match_fallback(${matchedProduct.sku})`],
+      };
+    }
+
     const listText = products
+      .slice(0, 10)
       .map(
         (p, i) =>
           `${i + 1}️⃣ *${p.name}* — ${currency} ${p.sellingPrice.toLocaleString()} (${
@@ -438,24 +520,10 @@ TEXT: <transcribed text>`,
       )
       .join("\n");
 
-    const firstImg = this.getOfficialProductImageUrl(
-      products[0].name,
-      products[0].imageUrl,
-      false
-    );
-
     return {
       replyText: useSinhala
         ? `✨ *${storeName} — අපගේ නිෂ්පාදන නාමාවලිය:*\n\n${listText}\n---BUBBLE---\nඔබට මිලදී ගැනීමට හෝ වැඩි විස්තර දැනගැනීමට අවශ්‍ය භාණ්ඩය සඳහන් කරන්න! 😊`
         : `✨ *${storeName} — Available Products:*\n\n${listText}\n---BUBBLE---\nLet me know which product you would like details on or wish to order! 😊`,
-      mediaCard: firstImg
-        ? {
-            name: products[0].name,
-            sku: products[0].sku,
-            imageUrl: firstImg,
-            caption: `${products[0].name} | ${currency} ${products[0].sellingPrice.toLocaleString()}`,
-          }
-        : undefined,
       tools: ["search_products_and_live_stock(fallback)"],
     };
   }
@@ -566,15 +634,33 @@ TEXT: <transcribed text>`,
         this.detectCurrentMessageLanguage(effectiveIncomingMessage);
 
       if (params.messageType === "AUDIO" && params.audioBase64) {
+        const tenantProductsForHints = await this.prisma.product
+          .findMany({
+            where: { isActive: true },
+            select: { name: true },
+            take: 15,
+          })
+          .catch(() => []);
         const voiceRes = await this.transcribeVoiceNote(
           params.audioBase64,
-          params.audioMimeType || "audio/ogg"
+          params.audioMimeType || "audio/ogg",
+          tenantProductsForHints.map((p) => p.name)
         );
         if (voiceRes?.transcript) {
           voiceTranscript = voiceRes.transcript;
           effectiveIncomingMessage = voiceRes.transcript;
           currentLang = voiceRes.detectedLang;
           executedTools.push(`voice_transcribed(${currentLang})`);
+        } else {
+          // Graceful reply if voice note could not be transcribed
+          return {
+            replyText:
+              currentLang === "ENGLISH"
+                ? `Sorry, I couldn't hear your voice message clearly. Could you please send it again or type your question? 🙏`
+                : `සමාවන්න, ඔබේ හඬ පණිවිඩය පැහැදිලිව ඇසුණේ නැත. කරුණාකර නැවත හඬ පණිවිඩයක් එවන්න හෝ ටයිප් කර විමසන්න! 🙏`,
+            executedTools: ["voice_transcription_retry_prompt"],
+            handoverTriggered: false,
+          };
         }
       }
 
@@ -646,22 +732,41 @@ TEXT: <transcribed text>`,
             orderBy: { createdAt: "asc" },
           });
 
-          const finalProducts =
-            products.length > 0
-              ? products
-              : await this.prisma.product.findMany({
-                  where: { isActive: true },
-                  select: {
-                    name: true,
-                    sku: true,
-                    sellingPrice: true,
-                    currentStock: true,
-                    description: true,
-                    imageUrl: true,
-                  },
-                  take: 10,
-                  orderBy: { createdAt: "asc" },
-                });
+          let finalProducts = products;
+          if (finalProducts.length === 0) {
+            const allActive = await this.prisma.product.findMany({
+              where: { isActive: true },
+              select: {
+                name: true,
+                sku: true,
+                sellingPrice: true,
+                currentStock: true,
+                description: true,
+                imageUrl: true,
+              },
+              take: 20,
+              orderBy: { createdAt: "asc" },
+            });
+            const fuzzyMatch = !isAll ? this.matchTenantProductByQuery(q, allActive) : null;
+            finalProducts = fuzzyMatch ? [fuzzyMatch] : allActive.slice(0, 10);
+          }
+
+          if (!isAll && finalProducts.length === 1) {
+            const matched = finalProducts[0];
+            const resolvedImg = this.getOfficialProductImageUrl(
+              matched.name || matched.sku,
+              matched.imageUrl,
+              isTrueHive
+            );
+            if (resolvedImg) {
+              productMediaCard = {
+                name: matched.name,
+                sku: matched.sku,
+                imageUrl: resolvedImg,
+                caption: `${matched.name} | ${currency} ${matched.sellingPrice.toLocaleString()}`,
+              };
+            }
+          }
 
           executedTools.push(
             `search_products_and_live_stock('${q}') -> ${finalProducts.length} items`
@@ -764,7 +869,7 @@ TEXT: <transcribed text>`,
           const shippingAddress = args.shippingAddress || "Via WhatsApp Chat";
           const isBankTransfer =
             String(args.paymentMethod || "").toUpperCase().includes("BANK") ||
-            /\b(bank|transfer|slip|deposit|බැංකු)\b/i.test(params.incomingMessage);
+            /\b(bank|transfer|slip|deposit|බැංකු)\b/i.test(effectiveIncomingMessage);
 
           const product = await this.prisma.product.findFirst({
             where: {
@@ -974,6 +1079,7 @@ ${customInstructions ? `STORE OWNER CUSTOM INSTRUCTIONS:\n${customInstructions}\
 
 🛠️ TOOL CALLING & ORDERS:
 - NEVER guess product prices or details — call \`search_products_and_live_stock\` or \`get_product_knowledge\`.
+- When a customer asks for a product photo, call \`get_product_knowledge\` for that product; the system automatically sends the official WhatsApp product photo, so NEVER paste raw image URLs or \`📎 [IMAGE: ...]\` tags in your reply text.
 - COD: call \`create_whatsapp_order\` with paymentMethod="COD" once customer supplies Name, Address, and Product/Qty.
 - Bank Transfer: call \`create_whatsapp_order\` with paymentMethod="BANK_TRANSFER" and instruct customer to upload slip for manual verification. Include \`formattedReceipt\` verbatim!`;
 
@@ -1005,7 +1111,8 @@ ${customInstructions ? `STORE OWNER CUSTOM INSTRUCTIONS:\n${customInstructions}\
           const callGeminiTurn = async (
             model: string,
             turnContents: Record<string, unknown>[],
-            allowTools = true
+            allowTools = true,
+            timeoutMs = 10000
           ) => {
             const res = await fetch(
               `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
@@ -1021,7 +1128,7 @@ ${customInstructions ? `STORE OWNER CUSTOM INSTRUCTIONS:\n${customInstructions}\
                     : { toolConfig: { functionCallingConfig: { mode: "NONE" } } }),
                   generationConfig: { temperature: 0.35, maxOutputTokens: 550 },
                 }),
-                signal: AbortSignal.timeout(4500),
+                signal: AbortSignal.timeout(timeoutMs),
               }
             );
 
@@ -1059,12 +1166,19 @@ ${customInstructions ? `STORE OWNER CUSTOM INSTRUCTIONS:\n${customInstructions}\
 
             try {
               turnResult = await Promise.any(
-                fastRaceModels.map((m) => callGeminiTurn(m, currentContents, allowTools))
+                fastRaceModels.map((m) => callGeminiTurn(m, currentContents, allowTools, 10000))
               );
             } catch {
               try {
-                turnResult = await callGeminiTurn("gemini-3-flash-preview", currentContents, allowTools);
-              } catch {}
+                turnResult = await callGeminiTurn(
+                  "gemini-3-flash-preview",
+                  currentContents,
+                  allowTools,
+                  14000
+                );
+              } catch (e: any) {
+                this.logger.warn(`Gemini turn ${turn} fallback failed: ${e.message}`);
+              }
             }
 
             if (!turnResult) break;
@@ -1120,8 +1234,15 @@ ${customInstructions ? `STORE OWNER CUSTOM INSTRUCTIONS:\n${customInstructions}\
           }
 
           if (finalReplyText) {
+            const cleanedReply = productMediaCard
+              ? finalReplyText
+                  .replace(/📎\s*\[IMAGE:[^\]]*\]\s*\n?/gi, "")
+                  .replace(/https?:\/\/res\.cloudinary\.com\/\S+/gi, "")
+                  .replace(/\n{3,}/g, "\n\n")
+                  .trim()
+              : finalReplyText;
             return {
-              replyText: finalReplyText,
+              replyText: cleanedReply || finalReplyText,
               executedTools: executedTools.length > 0 ? executedTools : [`gemini:${activeModel}`],
               handoverTriggered,
               createdOrderNumber,

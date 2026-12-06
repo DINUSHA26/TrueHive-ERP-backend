@@ -54,4 +54,39 @@ export class StorageService {
       throw err;
     }
   }
+
+  /**
+   * Upload WhatsApp voice note (OGG/Opus/M4A/MP3) to Cloudinary as universal MP3
+   * so all browsers (Chrome, Safari, iOS, Edge) can play it cleanly in the Admin Chat Panel
+   * without bloating PostgreSQL with base64 blobs.
+   */
+  async uploadAudio(
+    base64OrDataUrl: string,
+    mimeType = "audio/ogg",
+    folder = "voice-notes"
+  ): Promise<{ url: string; publicId: string; format?: string; bytes?: number } | null> {
+    if (!base64OrDataUrl) return null;
+    try {
+      const cleanMime = (mimeType || "audio/ogg").split(";")[0].trim();
+      const payload = base64OrDataUrl.startsWith("data:")
+        ? base64OrDataUrl
+        : `data:${cleanMime};base64,${base64OrDataUrl}`;
+
+      const result = await cloudinary.uploader.upload(payload, {
+        folder: `truehive-crm/${folder}`,
+        resource_type: "video",
+        format: "mp3",
+      });
+
+      return {
+        url: result.secure_url || result.url,
+        publicId: result.public_id,
+        format: result.format || "mp3",
+        bytes: result.bytes,
+      };
+    } catch (err: any) {
+      this.logger.warn(`Cloudinary audio upload failed (will fallback to inline): ${err.message}`);
+      return null;
+    }
+  }
 }

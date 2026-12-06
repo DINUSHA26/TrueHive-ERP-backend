@@ -5,9 +5,10 @@ import {
 } from "./whatsapp.controller";
 import { WhatsappService } from "./whatsapp.service";
 import { AiAgentModule } from "../ai-agent/ai-agent.module";
+import { StorageModule } from "@/infrastructure/storage/storage.module";
 
 @Module({
-  imports: [AiAgentModule],
+  imports: [AiAgentModule, StorageModule],
   controllers: [WhatsappController, WhatsappConfigController],
   providers: [WhatsappService],
   exports: [WhatsappService],
