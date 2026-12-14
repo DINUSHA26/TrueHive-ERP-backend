@@ -16,7 +16,10 @@ import {
   decryptSecret,
   maskSecret,
 } from "@/common/crypto/token-cipher";
-import { AiAgentService } from "../ai-agent/ai-agent.service";
+import {
+  AiAgentService,
+  InboundReferralContext,
+} from "../ai-agent/ai-agent.service";
 import { StorageService } from "@/infrastructure/storage/storage.service";
 import { TenantStatus } from "@prisma/client";
 
@@ -1069,7 +1072,7 @@ export class WhatsappService {
       });
       if (!binRes.ok) return null;
       const arrayBuf = await binRes.arrayBuffer();
-      if (arrayBuf.byteLength > 5 * 1024 * 1024) return null;
+      if (arrayBuf.byteLength > 10 * 1024 * 1024) return null;
       const base64 = Buffer.from(arrayBuf).toString("base64");
       return {
         base64,
@@ -1094,8 +1097,14 @@ export class WhatsappService {
     customerName: string;
     messageText: string;
     waMessageId: string;
-    messageType?: "TEXT" | "AUDIO" | "IMAGE";
+    messageType?: "TEXT" | "AUDIO" | "IMAGE" | "DOCUMENT";
     mediaId?: string;
+    imageBase64?: string;
+    imageMimeType?: string;
+    documentFilename?: string;
+    referral?: InboundReferralContext;
+    replyToWaMessageId?: string;
+    referredProductRetailerId?: string;
     graphBaseUrl?: string;
   }) {
     const resolvedTenantId =
@@ -1122,6 +1131,12 @@ export class WhatsappService {
         waMessageId,
         messageType = "TEXT",
         mediaId = "",
+        imageBase64: directImageBase64,
+        imageMimeType: directImageMimeType,
+        documentFilename,
+        referral,
+        replyToWaMessageId,
+        referredProductRetailerId,
         graphBaseUrl,
       } = params;
 
@@ -1146,155 +1161,41 @@ export class WhatsappService {
         return { status: "duplicate_ignored", tenantId: resolvedTenantId };
       }
 
-      const [tenant, creds] = await Promise.all([
+      const [tenant, creds, quotedMsg] = await Promise.all([
         this.prisma.tenant.findUnique({ where: { id: resolvedTenantId } }),
         this.resolveTenantCredentials(resolvedTenantId, graphBaseUrl),
+        replyToWaMessageId
+          ? this.prisma.chatMessage
+              .findFirst({
+                where: { waMessageId: replyToWaMessageId },
+                select: { content: true },
+              })
+              .catch(() => null)
+          : Promise.resolve(null),
       ]);
 
-      let combinedText = messageText;
-
-      // SPECIAL RULE: Image / Bank Transfer Slip -> Hold for Staff Verification
-      if (messageType === "IMAGE") {
-        const [mediaBin, existingCustomer, existingRoom] = await Promise.all([
-          mediaId
-            ? this.fetchWhatsAppMediaBinary(mediaId, resolvedTenantId, graphBaseUrl)
-            : Promise.resolve(null),
-          this.prisma.customer.findFirst({ where: { phone: customerPhone } }),
-          this.prisma.chatRoom.findFirst({
-            where: { whatsappPhone: customerPhone },
-            include: {
-              messages: {
-                where: { direction: "INBOUND", messageType: "TEXT" },
-                orderBy: { createdAt: "desc" },
-                take: 1,
-              },
-            },
-          }),
-        ]);
-
-        if (mediaBin?.dataUrl) {
-          const caption =
-            combinedText && !combinedText.startsWith("[")
-              ? combinedText
-              : "Bank Transfer Slip / Image Attachment (Awaiting Staff Verification)";
-          combinedText = `📎 [IMAGE: Payment_Slip.jpg]\n${mediaBin.dataUrl}\n${caption}`;
-        }
-
-        const prevText = existingRoom?.messages?.[0]?.content || "";
-        const isSinhalaOrSinglish =
-          /[\u0D80-\u0DFF]/.test(prevText) ||
-          /\b(kiyada|monada|kohomada|ganna|one|eka|mata|ewanna)\b/i.test(prevText);
-
-        const slipHoldReply = isSinhalaOrSinglish
-          ? `ස්තූතියි ${customerName}! ඔබ එවූ රිසිට්පත / ඡායාරූපය *${creds.tenantName}* වෙත ලැබුණා. ⏳\n\nබැංකු තැන්පතු (Bank Transfer) ස්වයංක්‍රීයව අනුමත නොවන අතර, අපගේ කාර්ය මණ්ඩලයේ නිලධාරියෙකු එය පරීක්ෂා කර ඉක්මනින්ම ඔබට දැනුම් දෙනු ඇත!`
-          : `Thank you ${customerName}! *${creds.tenantName}* has received your uploaded slip / image. ⏳\n\nBank Transfer payments are manually verified by our team before confirming your order. A staff member will update you shortly!`;
-
-        const sendHoldPromise = this.sendMessage(
-          customerPhone,
-          slipHoldReply,
-          resolvedTenantId,
-          graphBaseUrl
-        );
-
-        const customer =
-          existingCustomer ||
-          (await this.prisma.customer.create({
-            data: {
-              tenantId: resolvedTenantId,
-              name: customerName,
-              phone: customerPhone,
-              whatsappId: customerPhone,
-            },
-          }));
-
-        const chatRoom = existingRoom
-          ? await this.prisma.chatRoom.update({
-              where: { id: existingRoom.id },
-              data: {
-                customerName,
-                unreadCount: { increment: 1 },
-                lastMessageText: slipHoldReply,
-                lastMessageAt: new Date(),
-              },
-            })
-          : await this.prisma.chatRoom.create({
-              data: {
-                tenantId: resolvedTenantId,
-                customerId: customer.id,
-                whatsappPhone: customerPhone,
-                customerName,
-                isAiActive: true,
-                handoverStatus: "AI_ACTIVE",
-                unreadCount: 1,
-                lastMessageText: slipHoldReply,
-              },
-            });
-
-        const sendHoldRes = await sendHoldPromise;
-
-        await Promise.all([
-          this.prisma.chatMessage.createMany({
-            data: [
-              {
-                chatRoomId: chatRoom.id,
-                waMessageId,
-                direction: "INBOUND",
-                senderType: "CUSTOMER",
-                messageType,
-                content: combinedText,
-              },
-              {
-                chatRoomId: chatRoom.id,
-                waMessageId: sendHoldRes.waMessageId,
-                direction: "OUTBOUND",
-                senderType: "AI_BOT",
-                messageType: "TEXT",
-                content: slipHoldReply,
-                aiToolCalls: ["bank_transfer_manual_review_hold"],
-              },
-            ],
-          }),
-          this.realtime.broadcastChat(
-            "message-received",
-            {
-              chatRoomId: chatRoom.id,
-              phone: customerPhone,
-              customerName,
-              message: combinedText,
-              direction: "INBOUND",
-              isAiActive: chatRoom.isAiActive,
-            },
-            resolvedTenantId
-          ),
-          this.realtime.broadcastChat(
-            "message-sent",
-            {
-              chatRoomId: chatRoom.id,
-              phone: customerPhone,
-              customerName,
-              message: slipHoldReply,
-              direction: "OUTBOUND",
-            },
-            resolvedTenantId
-          ),
-          this.sendAdminAlert(
-            `🏦 *[${creds.tenantName} - Bank Slip Verification Required]*\nCustomer: ${customerName} (+${customerPhone})\nAction: Uploaded a Bank Transfer Slip / Image on WhatsApp.\nStatus: Awaiting Manual Staff Approval.`,
-            `${customerName} (+${customerPhone})`,
-            "Bank Transfer Slip Uploaded",
-            resolvedTenantId,
-            graphBaseUrl
-          ),
-        ]);
-
-        return {
-          success: true,
-          tenantId: resolvedTenantId,
-          sentToWhatsApp: sendHoldRes.success,
-          waMessageId: sendHoldRes.waMessageId,
-          replyText: slipHoldReply,
-          tools: ["bank_transfer_manual_review_hold"],
-        };
+      // Build optional Facebook Post / Ad referral header for CRM history & staff context
+      let referralBanner = "";
+      if (
+        referral &&
+        (referral.headline || referral.body || referral.sourceUrl)
+      ) {
+        const refHeadline = (referral.headline || "").trim();
+        const refBody = (referral.body || "")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 320);
+        const refSummary =
+          [refHeadline, refBody].filter(Boolean).join(" — ") ||
+          referral.sourceUrl ||
+          "Facebook Post";
+        referralBanner = `📣 [FACEBOOK POST: ${refSummary}]`;
       }
+
+      const rawCustomerText = (messageText || "").trim();
+      let combinedText = referralBanner
+        ? `${referralBanner}\n${rawCustomerText || "(Replied via Facebook Post)"}`
+        : rawCustomerText || `[${messageType} Received]`;
 
       // 3. Persist Customer & ChatRoom scoped to Tenant
       let customer = await this.prisma.customer.findFirst({
@@ -1339,11 +1240,16 @@ export class WhatsappService {
         });
       }
 
-      // Download voice note BEFORE checking tenantPaused/handover so staff in
-      // Human Handover mode can ALSO listen to customer voice notes in the Admin Panel!
+      // 4. Download media (Audio, Image, or Document) BEFORE checking tenantPaused/handover
+      // so staff in Human Handover mode can ALSO view customer images, slips, and voice notes!
       let audioBinary: { base64: string; mimeType: string; dataUrl: string } | null = null;
       let audioCloudUploadPromise: Promise<{ url: string; publicId: string } | null> =
         Promise.resolve(null);
+
+      let visualBinary: { base64: string; mimeType: string; dataUrl: string } | null = null;
+      let visualCloudUploadPromise: Promise<{ url: string; publicId: string } | null> =
+        Promise.resolve(null);
+
       if (messageType === "AUDIO" && mediaId) {
         audioBinary = await this.fetchWhatsAppMediaBinary(
           mediaId,
@@ -1353,6 +1259,34 @@ export class WhatsappService {
         if (audioBinary?.base64) {
           audioCloudUploadPromise = this.storage
             .uploadAudio(audioBinary.base64, audioBinary.mimeType, "voice-notes")
+            .catch(() => null);
+        }
+      } else if (messageType === "IMAGE" || messageType === "DOCUMENT") {
+        if (directImageBase64) {
+          const cleanBase64 = directImageBase64.replace(
+            /^data:[a-z0-9/+.-]+;base64,/i,
+            ""
+          );
+          const mime =
+            directImageMimeType ||
+            (messageType === "DOCUMENT" ? "application/pdf" : "image/jpeg");
+          visualBinary = {
+            base64: cleanBase64,
+            mimeType: mime,
+            dataUrl: `data:${mime};base64,${cleanBase64}`,
+          };
+        } else if (mediaId) {
+          visualBinary = await this.fetchWhatsAppMediaBinary(
+            mediaId,
+            resolvedTenantId,
+            graphBaseUrl
+          );
+        }
+
+        if (visualBinary?.dataUrl && visualBinary.mimeType.startsWith("image/")) {
+          visualCloudUploadPromise = this.storage
+            .uploadFile(visualBinary.dataUrl, "whatsapp-inbound")
+            .then((u) => ({ url: u.url, publicId: u.publicId }))
             .catch(() => null);
         }
       }
@@ -1373,6 +1307,18 @@ export class WhatsappService {
           combinedText = playableUrl
             ? `📎 [AUDIO: Voice_Message.${uploaded?.url ? "mp3" : "ogg"}]\n${playableUrl}\n${label}`
             : label;
+        } else if (messageType === "IMAGE" || messageType === "DOCUMENT") {
+          const uploadedImg = await visualCloudUploadPromise;
+          const displayUrl = uploadedImg?.url || visualBinary?.dataUrl;
+          pausedMediaUrl = uploadedImg?.url || undefined;
+          const attachTag =
+            messageType === "DOCUMENT"
+              ? `📎 [PDF: ${documentFilename || "Document_Attachment.pdf"}]`
+              : `📎 [IMAGE: Customer_Image_Attachment.jpg]`;
+          const captionLine = rawCustomerText || "Attachment Received (Staff Mode)";
+          combinedText = displayUrl
+            ? `${attachTag}\n${displayUrl}\n${captionLine}`
+            : `${attachTag}\n${captionLine}`;
         }
 
         await this.prisma.chatMessage.create({
@@ -1422,17 +1368,24 @@ export class WhatsappService {
         )
         .catch(() => {});
 
-      const [aiResult, uploadedAudio] = await Promise.all([
+      const [aiResult, uploadedAudio, uploadedVisual] = await Promise.all([
         this.aiAgent.runAgenticLoop({
           tenantId: resolvedTenantId,
           customerPhone,
           customerName,
-          incomingMessage: combinedText,
+          incomingMessage: rawCustomerText,
           messageType,
           audioBase64: audioBinary?.base64,
           audioMimeType: audioBinary?.mimeType,
+          imageBase64: visualBinary?.base64,
+          imageMimeType: visualBinary?.mimeType || directImageMimeType,
+          documentFilename,
+          referralContext: referral,
+          quotedMessageContent: quotedMsg?.content,
+          referredProductRetailerId,
         }),
         audioCloudUploadPromise,
+        visualCloudUploadPromise,
       ]);
 
       let inboundMediaUrl: string | undefined;
@@ -1445,6 +1398,39 @@ export class WhatsappService {
         combinedText = playableUrl
           ? `📎 [AUDIO: Voice_Message.${uploadedAudio?.url ? "mp3" : "ogg"}]\n${playableUrl}\n${transcriptLabel}`
           : transcriptLabel;
+      } else if (messageType === "IMAGE" || messageType === "DOCUMENT") {
+        const displayUrl = uploadedVisual?.url || visualBinary?.dataUrl;
+        inboundMediaUrl = uploadedVisual?.url || undefined;
+
+        let attachTag =
+          messageType === "DOCUMENT"
+            ? `📎 [PDF: ${documentFilename || "Customer_Document.pdf"}]`
+            : `📎 [IMAGE: Customer_Image.jpg]`;
+        let fallbackCaption = rawCustomerText || "Image Attachment";
+
+        if (aiResult.mediaClassification === "BANK_SLIP") {
+          attachTag =
+            messageType === "DOCUMENT"
+              ? `📎 [PDF: ${documentFilename || "Bank_Payment_Slip.pdf"}]`
+              : `📎 [IMAGE: Bank_Payment_Slip.jpg]`;
+          fallbackCaption =
+            rawCustomerText || "Bank Transfer Slip (Awaiting Staff Review & Verification)";
+        } else if (aiResult.mediaClassification === "PRODUCT_IMAGE") {
+          const prodTag = aiResult.matchedProductName
+            ? `Product_Inquiry_${aiResult.matchedProductName.replace(/[\[\]\n]/g, "")}`
+            : "Product_Inquiry";
+          attachTag = `📎 [IMAGE: ${prodTag}.jpg]`;
+          fallbackCaption =
+            rawCustomerText ||
+            (aiResult.matchedProductName
+              ? `Product Image Inquiry: ${aiResult.matchedProductName}`
+              : "Product Image Inquiry");
+        }
+
+        const mediaBlock = displayUrl
+          ? `${attachTag}\n${displayUrl}\n${fallbackCaption}`
+          : `${attachTag}\n${fallbackCaption}`;
+        combinedText = referralBanner ? `${referralBanner}\n${mediaBlock}` : mediaBlock;
       }
 
       await this.prisma.chatMessage.create({
@@ -1453,7 +1439,7 @@ export class WhatsappService {
           waMessageId,
           direction: "INBOUND",
           senderType: "CUSTOMER",
-          messageType,
+          messageType: messageType === "DOCUMENT" ? "IMAGE" : messageType,
           content: combinedText,
           mediaUrl: inboundMediaUrl,
         },
@@ -1475,7 +1461,9 @@ export class WhatsappService {
         )
         .catch(() => {});
 
-      const replyBubbles = this.splitIntoCleanBubbles(aiResult.replyText);
+      const sanitizedReply =
+        this.aiAgent.sanitizePoliteReplyText(aiResult.replyText) || aiResult.replyText;
+      const replyBubbles = this.splitIntoCleanBubbles(sanitizedReply);
       const sentBubbles: Array<{
         text: string;
         crmContent: string;
@@ -1527,8 +1515,8 @@ export class WhatsappService {
       }
 
       const lastBubble = sentBubbles[sentBubbles.length - 1] || {
-        text: aiResult.replyText,
-        crmContent: aiResult.replyText,
+        text: sanitizedReply,
+        crmContent: sanitizedReply,
         msgType: "TEXT" as const,
         waMessageId: `wamid.${Date.now()}`,
         success: false,
@@ -1581,7 +1569,17 @@ export class WhatsappService {
           }
         }),
         (async () => {
-          if (aiResult.bankTransferAlert) {
+          if (aiResult.mediaClassification === "BANK_SLIP") {
+            await this.sendAdminAlert(
+              `🏦 *[${creds.tenantName} - Bank Slip Verification Required]*\nCustomer: ${customerName} (+${customerPhone})\nAction: ${
+                aiResult.bankTransferAlert || "Uploaded a Bank Payment Slip on WhatsApp."
+              }\nStatus: Awaiting Manual Staff Review & Approval.`,
+              `${customerName} (+${customerPhone})`,
+              "Bank Transfer Slip Uploaded (Staff Review Needed)",
+              resolvedTenantId,
+              graphBaseUrl
+            );
+          } else if (aiResult.bankTransferAlert) {
             await this.sendAdminAlert(
               `🏦 *[${creds.tenantName} - Bank Transfer Order Request]*\nCustomer: ${customerName} (+${customerPhone})\nDetails: ${aiResult.bankTransferAlert}\nStatus: Awaiting Bank Slip & Manual Staff Approval.`,
               `${customerName} (+${customerPhone})`,
@@ -1616,6 +1614,8 @@ export class WhatsappService {
         waMessageId: lastBubble.waMessageId,
         replyText: replyBubbles.join("\n\n"),
         bubblesSent: sentBubbles.length,
+        mediaClassification: aiResult.mediaClassification,
+        matchedProductName: aiResult.matchedProductName,
         tools: aiResult.executedTools,
       };
     });

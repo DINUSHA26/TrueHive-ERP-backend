@@ -13,6 +13,7 @@ import {
 import { ApiTags, ApiOperation, ApiBearerAuth } from "@nestjs/swagger";
 import { Response } from "express";
 import { WhatsappService, SaveWhatsAppConfigDto } from "./whatsapp.service";
+import { InboundReferralContext } from "../ai-agent/ai-agent.service";
 import { Public, Roles } from "@/common/decorators/roles.decorator";
 import { CurrentTenantId } from "@/common/decorators/current-user.decorator";
 
@@ -32,8 +33,13 @@ function parseInboundWebhookPayload(body: any) {
   let customerName = "WhatsApp Customer";
   let messageText = "";
   let waMessageId = `wamid.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`;
-  let messageType: "TEXT" | "AUDIO" | "IMAGE" = "TEXT";
+  let messageType: "TEXT" | "AUDIO" | "IMAGE" | "DOCUMENT" = "TEXT";
   let mediaId = "";
+  let documentFilename = "";
+  let documentMimeType = "";
+  let referral: InboundReferralContext | undefined;
+  let replyToWaMessageId: string | undefined;
+  let referredProductRetailerId: string | undefined;
 
   if (isMeta) {
     const msg = value.messages[0];
@@ -41,13 +47,50 @@ function parseInboundWebhookPayload(body: any) {
     customerPhone = msg.from || "";
     customerName = value.contacts?.[0]?.profile?.name || customerPhone;
 
+    // Extract Meta Click-to-WhatsApp Facebook / Instagram Post or Ad referral payload
+    if (msg.referral && typeof msg.referral === "object") {
+      referral = {
+        sourceType: msg.referral.source_type || undefined,
+        sourceId: msg.referral.source_id ? String(msg.referral.source_id) : undefined,
+        sourceUrl: msg.referral.source_url || undefined,
+        headline: msg.referral.headline || undefined,
+        body: msg.referral.body || undefined,
+        mediaType: msg.referral.media_type || undefined,
+        imageUrl: msg.referral.image_url || undefined,
+        thumbnailUrl: msg.referral.thumbnail_url || undefined,
+        videoUrl: msg.referral.video_url || undefined,
+      };
+    }
+
+    // Extract WhatsApp swipe-reply / quoted message context or catalog product context
+    if (msg.context && typeof msg.context === "object") {
+      if (msg.context.id) {
+        replyToWaMessageId = String(msg.context.id);
+      }
+      if (msg.context.referred_product?.product_retailer_id) {
+        referredProductRetailerId = String(
+          msg.context.referred_product.product_retailer_id
+        );
+      }
+    }
+
     if (msg.type === "text") {
       messageText = msg.text?.body || "";
     } else if (msg.type === "interactive") {
       messageText =
         msg.interactive?.button_reply?.title ||
         msg.interactive?.list_reply?.title ||
+        msg.interactive?.list_reply?.description ||
         "";
+    } else if (msg.type === "button") {
+      messageText = msg.button?.text || msg.button?.payload || "";
+    } else if (msg.type === "order") {
+      const items = Array.isArray(msg.order?.product_items)
+        ? msg.order.product_items
+            .map((it: any) => `${it.product_retailer_id} (x${it.quantity || 1})`)
+            .join(", ")
+        : "";
+      messageText = [msg.order?.text, items].filter(Boolean).join(" — ");
     } else if (msg.type === "audio") {
       messageType = "AUDIO";
       mediaId = msg.audio?.id || "";
@@ -55,16 +98,16 @@ function parseInboundWebhookPayload(body: any) {
     } else if (msg.type === "image") {
       messageType = "IMAGE";
       mediaId = msg.image?.id || "";
-      messageText =
-        msg.image?.caption ||
-        "[Bank Transfer Slip / Image Attachment Uploaded]";
+      messageText = msg.image?.caption || "";
     } else if (msg.type === "document") {
-      messageType = "IMAGE";
+      const docMime = String(msg.document?.mime_type || "").toLowerCase();
+      messageType = docMime.startsWith("image/") ? "IMAGE" : "DOCUMENT";
       mediaId = msg.document?.id || "";
-      messageText =
-        msg.document?.caption ||
-        msg.document?.filename ||
-        "[Payment Document Uploaded]";
+      documentFilename = msg.document?.filename || "";
+      documentMimeType = docMime;
+      messageText = msg.document?.caption || "";
+    } else if (msg.type === "video") {
+      messageText = msg.video?.caption || "";
     }
   } else {
     customerPhone = String(body?.phone || "");
@@ -72,6 +115,26 @@ function parseInboundWebhookPayload(body: any) {
     messageText = String(body?.message || "");
     messageType = body?.messageType || "TEXT";
     if (body?.waMessageId) waMessageId = String(body.waMessageId);
+    if (body?.mediaId) mediaId = String(body.mediaId);
+    if (body?.documentFilename) documentFilename = String(body.documentFilename);
+    if (body?.documentMimeType) documentMimeType = String(body.documentMimeType);
+    if (body?.replyToWaMessageId) replyToWaMessageId = String(body.replyToWaMessageId);
+    if (body?.referredProductRetailerId) {
+      referredProductRetailerId = String(body.referredProductRetailerId);
+    }
+    if (body?.referral && typeof body.referral === "object") {
+      referral = {
+        sourceType: body.referral.source_type || body.referral.sourceType || undefined,
+        sourceId: body.referral.source_id || body.referral.sourceId || undefined,
+        sourceUrl: body.referral.source_url || body.referral.sourceUrl || undefined,
+        headline: body.referral.headline || undefined,
+        body: body.referral.body || undefined,
+        mediaType: body.referral.media_type || body.referral.mediaType || undefined,
+        imageUrl: body.referral.image_url || body.referral.imageUrl || undefined,
+        thumbnailUrl: body.referral.thumbnail_url || body.referral.thumbnailUrl || undefined,
+        videoUrl: body.referral.video_url || body.referral.videoUrl || undefined,
+      };
+    }
   }
 
   return {
@@ -85,8 +148,31 @@ function parseInboundWebhookPayload(body: any) {
     waMessageId,
     messageType,
     mediaId,
+    imageBase64: body?.imageBase64 || undefined,
+    imageMimeType: body?.imageMimeType || documentMimeType || undefined,
+    documentFilename: documentFilename || undefined,
+    referral,
+    replyToWaMessageId,
+    referredProductRetailerId,
     graphBaseUrl: body?.graphBaseUrl || undefined,
   };
+}
+
+function hasActionableInboundPayload(parsed: ReturnType<typeof parseInboundWebhookPayload>): boolean {
+  if (parsed.statusOnly) return false;
+  return Boolean(
+    (parsed.messageText && parsed.messageText.trim()) ||
+      parsed.mediaId ||
+      parsed.imageBase64 ||
+      parsed.messageType === "IMAGE" ||
+      parsed.messageType === "DOCUMENT" ||
+      parsed.messageType === "AUDIO" ||
+      parsed.referral?.body ||
+      parsed.referral?.headline ||
+      parsed.referral?.imageUrl ||
+      parsed.referral?.thumbnailUrl ||
+      parsed.referredProductRetailerId
+  );
 }
 
 /**
@@ -135,7 +221,7 @@ export class WhatsappController {
       return { status: "status_acknowledged" };
     }
 
-    if (!parsed.customerPhone || !parsed.messageText.trim()) {
+    if (!parsed.customerPhone || !hasActionableInboundPayload(parsed)) {
       return { status: "no_message_content" };
     }
 
@@ -145,10 +231,16 @@ export class WhatsappController {
       wabaId: parsed.wabaId,
       customerPhone: parsed.customerPhone,
       customerName: parsed.customerName,
-      messageText: parsed.messageText,
+      messageText: parsed.messageText || "",
       waMessageId: parsed.waMessageId,
       messageType: parsed.messageType,
       mediaId: parsed.mediaId,
+      imageBase64: parsed.imageBase64,
+      imageMimeType: parsed.imageMimeType,
+      documentFilename: parsed.documentFilename,
+      referral: parsed.referral,
+      replyToWaMessageId: parsed.replyToWaMessageId,
+      referredProductRetailerId: parsed.referredProductRetailerId,
       graphBaseUrl: parsed.graphBaseUrl,
     });
   }
@@ -195,7 +287,7 @@ export class WhatsappConfigController {
   async handleInboundAlias(@Body() body: any) {
     const parsed = parseInboundWebhookPayload(body);
     if (parsed.statusOnly) return { status: "status_acknowledged" };
-    if (!parsed.customerPhone || !parsed.messageText.trim()) {
+    if (!parsed.customerPhone || !hasActionableInboundPayload(parsed)) {
       return { status: "no_message_content" };
     }
     return this.whatsappService.processInboundMessage({
@@ -204,10 +296,16 @@ export class WhatsappConfigController {
       wabaId: parsed.wabaId,
       customerPhone: parsed.customerPhone,
       customerName: parsed.customerName,
-      messageText: parsed.messageText,
+      messageText: parsed.messageText || "",
       waMessageId: parsed.waMessageId,
       messageType: parsed.messageType,
       mediaId: parsed.mediaId,
+      imageBase64: parsed.imageBase64,
+      imageMimeType: parsed.imageMimeType,
+      documentFilename: parsed.documentFilename,
+      referral: parsed.referral,
+      replyToWaMessageId: parsed.replyToWaMessageId,
+      referredProductRetailerId: parsed.referredProductRetailerId,
       graphBaseUrl: parsed.graphBaseUrl,
     });
   }
