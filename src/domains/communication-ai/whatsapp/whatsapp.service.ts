@@ -1097,7 +1097,7 @@ export class WhatsappService {
     customerName: string;
     messageText: string;
     waMessageId: string;
-    messageType?: "TEXT" | "AUDIO" | "IMAGE" | "DOCUMENT";
+    messageType?: "TEXT" | "AUDIO" | "IMAGE" | "DOCUMENT" | "VIDEO";
     mediaId?: string;
     imageBase64?: string;
     imageMimeType?: string;
@@ -1105,6 +1105,7 @@ export class WhatsappService {
     referral?: InboundReferralContext;
     replyToWaMessageId?: string;
     referredProductRetailerId?: string;
+    rawWebhookKeys?: string[];
     graphBaseUrl?: string;
   }) {
     const resolvedTenantId =
@@ -1137,6 +1138,7 @@ export class WhatsappService {
         referral,
         replyToWaMessageId,
         referredProductRetailerId,
+        rawWebhookKeys,
         graphBaseUrl,
       } = params;
 
@@ -1174,27 +1176,29 @@ export class WhatsappService {
           : Promise.resolve(null),
       ]);
 
-      // Build optional Facebook Post / Ad referral header for CRM history & staff context
-      let referralBanner = "";
-      if (
-        referral &&
-        (referral.headline || referral.body || referral.sourceUrl)
-      ) {
-        const refHeadline = (referral.headline || "").trim();
-        const refBody = (referral.body || "")
+      const formatSocialBanner = (ref?: InboundReferralContext): string => {
+        if (!ref || (!ref.headline && !ref.body && !ref.sourceUrl)) return "";
+        const plat = ref.platform || "FACEBOOK";
+        const refHeadline = (ref.headline || "").trim();
+        const refBody = (ref.body || "")
           .replace(/\s+/g, " ")
           .trim()
           .slice(0, 320);
         const refSummary =
           [refHeadline, refBody].filter(Boolean).join(" — ") ||
-          referral.sourceUrl ||
-          "Facebook Post";
-        referralBanner = `📣 [FACEBOOK POST: ${refSummary}]`;
-      }
+          ref.sourceUrl ||
+          "Social Post";
+        if (plat === "INSTAGRAM") return `📸 [INSTAGRAM POST: ${refSummary}]`;
+        if (plat === "TIKTOK") return `🎵 [TIKTOK POST: ${refSummary}]`;
+        return `📣 [FACEBOOK POST: ${refSummary}]`;
+      };
+
+      // Build optional Facebook / Instagram / TikTok Post referral header for CRM history & staff context
+      let referralBanner = formatSocialBanner(referral);
 
       const rawCustomerText = (messageText || "").trim();
       let combinedText = referralBanner
-        ? `${referralBanner}\n${rawCustomerText || "(Replied via Facebook Post)"}`
+        ? `${referralBanner}\n${rawCustomerText || "(Replied via Social Media Post)"}`
         : rawCustomerText || `[${messageType} Received]`;
 
       // 3. Persist Customer & ChatRoom scoped to Tenant
@@ -1261,7 +1265,11 @@ export class WhatsappService {
             .uploadAudio(audioBinary.base64, audioBinary.mimeType, "voice-notes")
             .catch(() => null);
         }
-      } else if (messageType === "IMAGE" || messageType === "DOCUMENT") {
+      } else if (
+        messageType === "IMAGE" ||
+        messageType === "DOCUMENT" ||
+        messageType === "VIDEO"
+      ) {
         if (directImageBase64) {
           const cleanBase64 = directImageBase64.replace(
             /^data:[a-z0-9/+.-]+;base64,/i,
@@ -1269,7 +1277,11 @@ export class WhatsappService {
           );
           const mime =
             directImageMimeType ||
-            (messageType === "DOCUMENT" ? "application/pdf" : "image/jpeg");
+            (messageType === "DOCUMENT"
+              ? "application/pdf"
+              : messageType === "VIDEO"
+              ? "video/mp4"
+              : "image/jpeg");
           visualBinary = {
             base64: cleanBase64,
             mimeType: mime,
@@ -1307,18 +1319,25 @@ export class WhatsappService {
           combinedText = playableUrl
             ? `📎 [AUDIO: Voice_Message.${uploaded?.url ? "mp3" : "ogg"}]\n${playableUrl}\n${label}`
             : label;
-        } else if (messageType === "IMAGE" || messageType === "DOCUMENT") {
+        } else if (
+          messageType === "IMAGE" ||
+          messageType === "DOCUMENT" ||
+          messageType === "VIDEO"
+        ) {
           const uploadedImg = await visualCloudUploadPromise;
           const displayUrl = uploadedImg?.url || visualBinary?.dataUrl;
           pausedMediaUrl = uploadedImg?.url || undefined;
           const attachTag =
             messageType === "DOCUMENT"
               ? `📎 [PDF: ${documentFilename || "Document_Attachment.pdf"}]`
+              : messageType === "VIDEO"
+              ? `📎 [VIDEO: Customer_Video_Attachment.mp4]`
               : `📎 [IMAGE: Customer_Image_Attachment.jpg]`;
           const captionLine = rawCustomerText || "Attachment Received (Staff Mode)";
-          combinedText = displayUrl
-            ? `${attachTag}\n${displayUrl}\n${captionLine}`
-            : `${attachTag}\n${captionLine}`;
+          combinedText =
+            displayUrl && messageType !== "VIDEO"
+              ? `${attachTag}\n${displayUrl}\n${captionLine}`
+              : `${attachTag}\n${captionLine}`;
         }
 
         await this.prisma.chatMessage.create({
@@ -1383,10 +1402,19 @@ export class WhatsappService {
           referralContext: referral,
           quotedMessageContent: quotedMsg?.content,
           referredProductRetailerId,
+          rawWebhookKeys,
         }),
         audioCloudUploadPromise,
         visualCloudUploadPromise,
       ]);
+
+      // If AI unfurled a shared Facebook / Instagram / TikTok URL from the text body, persist that banner too!
+      if (!referralBanner && aiResult.resolvedReferral) {
+        referralBanner = formatSocialBanner(aiResult.resolvedReferral);
+        if (referralBanner && messageType === "TEXT") {
+          combinedText = `${referralBanner}\n${rawCustomerText || "(Replied via Social Media Post)"}`;
+        }
+      }
 
       let inboundMediaUrl: string | undefined;
       if (messageType === "AUDIO") {
@@ -1398,15 +1426,26 @@ export class WhatsappService {
         combinedText = playableUrl
           ? `📎 [AUDIO: Voice_Message.${uploadedAudio?.url ? "mp3" : "ogg"}]\n${playableUrl}\n${transcriptLabel}`
           : transcriptLabel;
-      } else if (messageType === "IMAGE" || messageType === "DOCUMENT") {
-        const displayUrl = uploadedVisual?.url || visualBinary?.dataUrl;
+      } else if (
+        messageType === "IMAGE" ||
+        messageType === "DOCUMENT" ||
+        messageType === "VIDEO"
+      ) {
+        const displayUrl =
+          messageType === "VIDEO"
+            ? uploadedVisual?.url || ""
+            : uploadedVisual?.url || visualBinary?.dataUrl;
         inboundMediaUrl = uploadedVisual?.url || undefined;
 
         let attachTag =
           messageType === "DOCUMENT"
             ? `📎 [PDF: ${documentFilename || "Customer_Document.pdf"}]`
+            : messageType === "VIDEO"
+            ? `📎 [VIDEO: Customer_Product_Video.mp4]`
             : `📎 [IMAGE: Customer_Image.jpg]`;
-        let fallbackCaption = rawCustomerText || "Image Attachment";
+        let fallbackCaption =
+          rawCustomerText ||
+          (messageType === "VIDEO" ? "Video Attachment" : "Image Attachment");
 
         if (aiResult.mediaClassification === "BANK_SLIP") {
           attachTag =
@@ -1419,12 +1458,15 @@ export class WhatsappService {
           const prodTag = aiResult.matchedProductName
             ? `Product_Inquiry_${aiResult.matchedProductName.replace(/[\[\]\n]/g, "")}`
             : "Product_Inquiry";
-          attachTag = `📎 [IMAGE: ${prodTag}.jpg]`;
+          attachTag =
+            messageType === "VIDEO"
+              ? `📎 [VIDEO: ${prodTag}.mp4]`
+              : `📎 [IMAGE: ${prodTag}.jpg]`;
           fallbackCaption =
             rawCustomerText ||
             (aiResult.matchedProductName
-              ? `Product Image Inquiry: ${aiResult.matchedProductName}`
-              : "Product Image Inquiry");
+              ? `Product Inquiry: ${aiResult.matchedProductName}`
+              : "Product Inquiry");
         }
 
         const mediaBlock = displayUrl
@@ -1439,7 +1481,10 @@ export class WhatsappService {
           waMessageId,
           direction: "INBOUND",
           senderType: "CUSTOMER",
-          messageType: messageType === "DOCUMENT" ? "IMAGE" : messageType,
+          messageType:
+            messageType === "DOCUMENT" || messageType === "VIDEO"
+              ? "IMAGE"
+              : messageType,
           content: combinedText,
           mediaUrl: inboundMediaUrl,
         },

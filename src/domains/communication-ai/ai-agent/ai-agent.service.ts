@@ -4,7 +4,10 @@ import { RealtimeService } from "@/infrastructure/realtime/realtime.service";
 import { TenantContext } from "@/common/context/tenant-context";
 import { HandoverStatus, PaymentMethod } from "@prisma/client";
 
+export type SocialPlatform = "FACEBOOK" | "INSTAGRAM" | "TIKTOK" | "SOCIAL_MEDIA";
+
 export interface InboundReferralContext {
+  platform?: SocialPlatform;
   sourceType?: string;
   sourceId?: string;
   sourceUrl?: string;
@@ -14,6 +17,7 @@ export interface InboundReferralContext {
   imageUrl?: string;
   thumbnailUrl?: string;
   videoUrl?: string;
+  ctwaClid?: string;
 }
 
 export interface AgentLoopParams {
@@ -21,7 +25,7 @@ export interface AgentLoopParams {
   customerPhone: string;
   customerName: string;
   incomingMessage: string;
-  messageType?: "TEXT" | "AUDIO" | "IMAGE" | "DOCUMENT";
+  messageType?: "TEXT" | "AUDIO" | "IMAGE" | "DOCUMENT" | "VIDEO";
   audioBase64?: string;
   audioMimeType?: string;
   imageBase64?: string;
@@ -30,6 +34,7 @@ export interface AgentLoopParams {
   referralContext?: InboundReferralContext;
   quotedMessageContent?: string;
   referredProductRetailerId?: string;
+  rawWebhookKeys?: string[];
 }
 
 export interface ProductMediaCard {
@@ -50,6 +55,7 @@ export interface AgentLoopResult {
   voiceTranscript?: string;
   mediaClassification?: "BANK_SLIP" | "PRODUCT_IMAGE" | "OTHER";
   matchedProductName?: string;
+  resolvedReferral?: InboundReferralContext;
 }
 
 export type DetectedLanguage = "ENGLISH" | "SINHALA" | "SINGLISH" | "TAMIL" | "TAMLISH";
@@ -162,6 +168,10 @@ export class AiAgentService {
     string,
     { mimeType: string; base64: string; expiresAt: number }
   >();
+  private readonly socialUrlCache = new Map<
+    string,
+    { referral: InboundReferralContext; expiresAt: number }
+  >();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -177,6 +187,7 @@ export class AiAgentService {
     if (!raw) return "";
 
     return raw
+      .replace(/\*\*([^*\n]+)\*\*/g, "*$1*")
       .replace(
         /[\u{1F600}-\u{1F64E}\u{1F910}-\u{1F917}\u{1F920}-\u{1F92F}\u{1F970}-\u{1F97A}\u{1FAE0}-\u{1FAE8}\u{2639}\u{263A}]\uFE0F?/gu,
         ""
@@ -484,7 +495,7 @@ export class AiAgentService {
       "photo", "photos", "pic", "pics", "picture", "pictures", "image", "images", "price", "cost",
       "details", "info", "information", "product", "products", "item", "items", "buy", "order",
       "have", "do", "what", "which", "how", "much", "available", "stock", "hello", "hi", "get", "more",
-      "facebook", "post", "ad", "from", "with", "one",
+      "facebook", "instagram", "tiktok", "reel", "reels", "video", "post", "ad", "from", "with", "one",
       "mata", "eka", "ekak", "meka", "kiyada", "ewanna", "denna", "ganna", "ona", "oni", "monada",
       "thiyenne", "thiyenawada", "wisthara", "wisthare", "gana", "gena", "poddak", "tikak", "photoekak",
       "මට", "එක", "එකක්", "මේක", "කීයද", "එවන්න", "දෙන්න", "ගන්න", "ඕනෙ", "ඕන", "විස්තර", "ෆොටෝ",
@@ -588,6 +599,277 @@ export class AiAgentService {
     }
   }
 
+  public detectSocialPlatform(urlOrHint?: string | null): SocialPlatform {
+    const lower = (urlOrHint || "").toLowerCase();
+    if (lower.includes("tiktok.com")) return "TIKTOK";
+    if (lower.includes("instagram.com") || lower.includes("instagr.am")) return "INSTAGRAM";
+    if (
+      lower.includes("facebook.com") ||
+      lower.includes("fb.watch") ||
+      lower.includes("fb.me") ||
+      lower.includes("fb.com")
+    ) {
+      return "FACEBOOK";
+    }
+    return "FACEBOOK";
+  }
+
+  private decodeHtmlEntities(input: string): string {
+    if (!input) return "";
+    return input
+      .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => {
+        try {
+          return String.fromCodePoint(parseInt(hex, 16));
+        } catch {
+          return "";
+        }
+      })
+      .replace(/&#(\d+);/g, (_, dec) => {
+        try {
+          return String.fromCodePoint(parseInt(dec, 10));
+        } catch {
+          return "";
+        }
+      })
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;|&apos;/g, "'")
+      .replace(/&amp;/g, "&")
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&nbsp;/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  private extractMetaTagContent(html: string, keys: string[]): string {
+    for (const key of keys) {
+      const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const re1 = new RegExp(
+        `<meta[^>]+(?:property|name)=["']${escaped}["'][^>]+content=["']([^"']+)["']`,
+        "i"
+      );
+      const m1 = html.match(re1);
+      if (m1?.[1]) return this.decodeHtmlEntities(m1[1]);
+
+      const re2 = new RegExp(
+        `<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']${escaped}["']`,
+        "i"
+      );
+      const m2 = html.match(re2);
+      if (m2?.[1]) return this.decodeHtmlEntities(m2[1]);
+    }
+    return "";
+  }
+
+  /**
+   * Extracts and unfurls Facebook, Instagram, and TikTok post/reel/video URLs
+   * using TikTok official oEmbed API + OpenGraph social preview metadata.
+   */
+  public async unfurlSocialMediaPostUrl(
+    rawUrl: string
+  ): Promise<InboundReferralContext | null> {
+    if (!rawUrl) return null;
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(rawUrl.trim());
+    } catch {
+      return null;
+    }
+
+    if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") {
+      return null;
+    }
+
+    const host = parsedUrl.hostname.toLowerCase();
+    const allowedDomains = [
+      "facebook.com",
+      "fb.watch",
+      "fb.me",
+      "fb.com",
+      "instagram.com",
+      "instagr.am",
+      "tiktok.com",
+    ];
+    if (!allowedDomains.some((d) => host === d || host.endsWith(`.${d}`))) {
+      return null;
+    }
+
+    const cleanUrl = parsedUrl.toString();
+    const now = Date.now();
+    const cached = this.socialUrlCache.get(cleanUrl);
+    if (cached && cached.expiresAt > now) {
+      return cached.referral;
+    }
+
+    const platform = this.detectSocialPlatform(host);
+    let headline = "";
+    let body = "";
+    let thumbnailUrl = "";
+    let resolvedUrl = cleanUrl;
+
+    try {
+      if (platform === "TIKTOK") {
+        // 1. Follow short-link redirects (vt.tiktok.com / vm.tiktok.com) to canonical video URL
+        let html = "";
+        try {
+          const pageRes = await fetch(cleanUrl, {
+            method: "GET",
+            redirect: "follow",
+            headers: {
+              "User-Agent":
+                "Mozilla/5.0 (compatible; facebookexternalhit/1.1; +http://www.facebook.com/externalhit_uatext.php)",
+              Accept: "text/html,application/xhtml+xml",
+            },
+            signal: AbortSignal.timeout(3500),
+          });
+          if (pageRes.url) resolvedUrl = pageRes.url;
+          if (pageRes.ok) html = (await pageRes.text()).slice(0, 180_000);
+        } catch {}
+
+        // 2. Query TikTok's official public oEmbed endpoint for exact caption + thumbnail
+        try {
+          const oembedRes = await fetch(
+            `https://www.tiktok.com/oembed?url=${encodeURIComponent(resolvedUrl)}`,
+            { signal: AbortSignal.timeout(3000) }
+          );
+          if (oembedRes.ok) {
+            const oembed: any = await oembedRes.json();
+            if (oembed?.author_name) headline = String(oembed.author_name).trim();
+            if (oembed?.title) body = String(oembed.title).trim();
+            if (oembed?.thumbnail_url) thumbnailUrl = String(oembed.thumbnail_url).trim();
+          }
+        } catch {}
+
+        if (html) {
+          if (!headline) {
+            headline = this.extractMetaTagContent(html, ["og:title", "twitter:title"]);
+          }
+          if (!body) {
+            body = this.extractMetaTagContent(html, [
+              "og:description",
+              "description",
+              "twitter:description",
+            ]);
+          }
+          if (!thumbnailUrl) {
+            thumbnailUrl = this.extractMetaTagContent(html, ["og:image", "twitter:image"]);
+          }
+        }
+      } else {
+        // Facebook & Instagram OpenGraph Unfurling
+        const res = await fetch(cleanUrl, {
+          method: "GET",
+          redirect: "follow",
+          headers: {
+            "User-Agent":
+              "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+            "Accept-Language": "en-US,en;q=0.9",
+            Accept: "text/html,application/xhtml+xml",
+          },
+          signal: AbortSignal.timeout(3500),
+        });
+        if (res.url) resolvedUrl = res.url;
+        if (res.ok) {
+          const html = (await res.text()).slice(0, 200_000);
+          const ogTitle = this.extractMetaTagContent(html, ["og:title", "twitter:title"]);
+          const ogDesc = this.extractMetaTagContent(html, [
+            "og:description",
+            "description",
+            "twitter:description",
+          ]);
+          const ogImg = this.extractMetaTagContent(html, ["og:image", "twitter:image"]);
+          const htmlTitleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+          const pageTitle = htmlTitleMatch?.[1]
+            ? this.decodeHtmlEntities(htmlTitleMatch[1])
+            : "";
+
+          const genericTitles = /^(facebook|instagram|log in|login|watch|tiktok)$/i;
+          headline = !genericTitles.test(ogTitle)
+            ? ogTitle
+            : !genericTitles.test(pageTitle)
+            ? pageTitle
+            : "";
+          body = ogDesc || (!genericTitles.test(ogTitle) ? ogTitle : "");
+          thumbnailUrl = ogImg;
+        }
+      }
+    } catch (e: any) {
+      this.logger.warn(`Social URL unfurl warning (${cleanUrl}): ${e.message}`);
+    }
+
+    const resolvedPlatform = this.detectSocialPlatform(resolvedUrl || cleanUrl);
+    const referral: InboundReferralContext = {
+      platform: resolvedPlatform,
+      sourceType: "post",
+      sourceUrl: resolvedUrl || cleanUrl,
+      ...(headline ? { headline } : {}),
+      ...(body ? { body } : {}),
+      ...(thumbnailUrl ? { thumbnailUrl } : {}),
+    };
+
+    if (this.socialUrlCache.size > 200) {
+      const firstKey = this.socialUrlCache.keys().next().value;
+      if (firstKey) this.socialUrlCache.delete(firstKey);
+    }
+    this.socialUrlCache.set(cleanUrl, {
+      referral,
+      expiresAt: now + 15 * 60 * 1000,
+    });
+
+    return referral;
+  }
+
+  private async resolveEffectiveSocialReferral(
+    incomingText: string,
+    existingReferral?: InboundReferralContext
+  ): Promise<{ referral?: InboundReferralContext; strippedMessageText: string }> {
+    const socialUrlRegex =
+      /https?:\/\/(?:www\.|m\.|web\.|vt\.|vm\.)?(?:facebook\.com|fb\.watch|fb\.me|fb\.com|instagram\.com|instagr\.am|tiktok\.com)\/[^\s<>"]+/i;
+
+    const urlMatch = (incomingText || "").match(socialUrlRegex);
+    const matchedUrl = urlMatch?.[0] ? urlMatch[0].replace(/[),.!?]+$/, "") : "";
+    const strippedMessageText = matchedUrl
+      ? (incomingText || "").replace(matchedUrl, "").trim()
+      : (incomingText || "").trim();
+
+    if (existingReferral) {
+      const platform =
+        existingReferral.platform ||
+        this.detectSocialPlatform(
+          existingReferral.sourceUrl || existingReferral.headline || ""
+        );
+      let enriched: InboundReferralContext = { ...existingReferral, platform };
+
+      // If Meta provided sourceUrl (e.g. fb.me / instagram.com) without post body, unfurl it!
+      if (!enriched.body && (enriched.sourceUrl || matchedUrl)) {
+        const unfurled = await this.unfurlSocialMediaPostUrl(
+          enriched.sourceUrl || matchedUrl
+        );
+        if (unfurled) {
+          enriched = {
+            ...unfurled,
+            ...enriched,
+            platform: unfurled.platform || platform,
+            headline: enriched.headline || unfurled.headline,
+            body: enriched.body || unfurled.body,
+            thumbnailUrl:
+              enriched.thumbnailUrl || enriched.imageUrl || unfurled.thumbnailUrl,
+          };
+        }
+      }
+      return { referral: enriched, strippedMessageText };
+    }
+
+    if (matchedUrl) {
+      const unfurled = await this.unfurlSocialMediaPostUrl(matchedUrl);
+      if (unfurled) {
+        return { referral: unfurled, strippedMessageText };
+      }
+    }
+
+    return { referral: undefined, strippedMessageText: incomingText };
+  }
+
   /**
    * Uses Gemini Multimodal Vision to inspect an inbound customer image or PDF document:
    * 1. Distinguishes BANK_SLIP (bank transfer receipt, ATM slip, mobile banking screenshot)
@@ -620,6 +902,10 @@ export class AiAgentService {
       "image/heif",
       "image/gif",
       "application/pdf",
+      "video/mp4",
+      "video/3gpp",
+      "video/quicktime",
+      "video/webm",
     ]);
     const effectiveMime =
       cleanMime === "image/jpg"
@@ -628,14 +914,16 @@ export class AiAgentService {
         ? cleanMime
         : cleanMime.startsWith("image/")
         ? "image/jpeg"
+        : cleanMime.startsWith("video/")
+        ? "video/mp4"
         : null;
 
     if (!effectiveMime) return null;
 
-    // Fetch up to 8 compact reference thumbnails of active store products in parallel
+    // Fetch up to 20 compact reference thumbnails of active store products in parallel
     const productsWithImages = params.products
       .filter((p) => p.imageUrl && p.imageUrl.startsWith("http"))
-      .slice(0, 8);
+      .slice(0, 20);
 
     const thumbResults =
       effectiveMime !== "application/pdf"
@@ -1124,19 +1412,29 @@ TEXT: <transcribed text>`,
           (m) => m.direction === "INBOUND" && m.messageType === "TEXT" && m.content
         )?.content || "";
 
+      if (params.rawWebhookKeys?.length) {
+        executedTools.push(`webhook_keys(${params.rawWebhookKeys.join(",")})`);
+      }
+
       let effectiveIncomingMessage = (params.incomingMessage || "").trim();
+      const { referral: effectiveReferral, strippedMessageText } =
+        await this.resolveEffectiveSocialReferral(
+          effectiveIncomingMessage,
+          params.referralContext
+        );
+
       let currentLang: DetectedLanguage = this.detectCurrentMessageLanguage(
-        effectiveIncomingMessage,
+        strippedMessageText || effectiveIncomingMessage,
         lastCustomerTextInHistory
       );
 
       const hasReferral = Boolean(
-        params.referralContext &&
-          (params.referralContext.body ||
-            params.referralContext.headline ||
-            params.referralContext.imageUrl ||
-            params.referralContext.thumbnailUrl ||
-            params.referralContext.sourceUrl)
+        effectiveReferral &&
+          (effectiveReferral.body ||
+            effectiveReferral.headline ||
+            effectiveReferral.imageUrl ||
+            effectiveReferral.thumbnailUrl ||
+            effectiveReferral.sourceUrl)
       );
       const hasQuotedReply = Boolean(
         params.quotedMessageContent || params.referredProductRetailerId
@@ -1169,9 +1467,13 @@ TEXT: <transcribed text>`,
       }
 
       // ------------------------------------------------------------------
-      // 2. CUSTOMER IMAGE / DOCUMENT VISION: PRODUCT IMAGE vs BANK SLIP
+      // 2. CUSTOMER IMAGE / VIDEO / DOCUMENT VISION: PRODUCT vs BANK SLIP
       // ------------------------------------------------------------------
-      if (params.messageType === "IMAGE" || params.messageType === "DOCUMENT") {
+      if (
+        params.messageType === "IMAGE" ||
+        params.messageType === "DOCUMENT" ||
+        params.messageType === "VIDEO"
+      ) {
         const recentHistorySnippet = (recentChatRoom?.messages || [])
           .slice(0, 4)
           .reverse()
@@ -1190,7 +1492,11 @@ TEXT: <transcribed text>`,
               mediaBase64: params.imageBase64,
               mediaMimeType:
                 params.imageMimeType ||
-                (params.messageType === "DOCUMENT" ? "application/pdf" : "image/jpeg"),
+                (params.messageType === "DOCUMENT"
+                  ? "application/pdf"
+                  : params.messageType === "VIDEO"
+                  ? "video/mp4"
+                  : "image/jpeg"),
               captionText: effectiveIncomingMessage,
               documentFilename: params.documentFilename,
               storeName,
@@ -1203,6 +1509,7 @@ TEXT: <transcribed text>`,
         // Heuristic fallback when Vision API is unavailable or image could not be fetched
         const captionAndFile = `${effectiveIncomingMessage} ${params.documentFilename || ""}`.toLowerCase();
         const captionLooksLikeProductInquiry =
+          params.messageType === "VIDEO" ||
           /\b(kiyada|price|how much|cost|details|wisthara|wisthare|info|available|stock|meka|this|what is|explain)\b/i.test(
             captionAndFile
           );
@@ -1407,10 +1714,17 @@ STRICT RESPONSE RULES:
       }
 
       // ------------------------------------------------------------------
-      // 3. FACEBOOK POST / AD REFERRAL & QUOTED MESSAGE CONTEXT RESOLUTION
+      // 3. SOCIAL MEDIA POST (FACEBOOK / INSTAGRAM / TIKTOK) & QUOTE CONTEXT
       // ------------------------------------------------------------------
+      const socialPlatformLabel =
+        effectiveReferral?.platform === "INSTAGRAM"
+          ? "Instagram"
+          : effectiveReferral?.platform === "TIKTOK"
+          ? "TikTok"
+          : "Facebook";
+
       const referralSearchText = hasReferral
-        ? [params.referralContext?.headline, params.referralContext?.body]
+        ? [effectiveReferral?.headline, effectiveReferral?.body]
             .filter(Boolean)
             .join(" ")
         : "";
@@ -1418,9 +1732,11 @@ STRICT RESPONSE RULES:
       let preMatchedReferralProduct: CatalogProductRecord | null = null;
       let referralImageInline: { mimeType: string; base64: string } | null = null;
 
-      if (hasReferral) {
+      if (hasReferral && effectiveReferral) {
         executedTools.push(
-          `facebook_referral_context(${params.referralContext?.sourceType || "post"})`
+          `social_referral_context(${(effectiveReferral.platform || "FACEBOOK").toLowerCase()}:${
+            effectiveReferral.sourceType || "post"
+          })`
         );
         if (referralSearchText && allActiveProducts.length > 0) {
           preMatchedReferralProduct = this.matchTenantProductByQuery(
@@ -1428,14 +1744,49 @@ STRICT RESPONSE RULES:
             allActiveProducts
           );
         }
-        // If the Facebook post text didn't directly match a product name (e.g. post text was brief/poetic)
-        // and Meta supplied the post's image or video thumbnail URL, attach it for Gemini Vision!
+
+        // If text matching alone didn't pinpoint the product and the Facebook/Instagram/TikTok post
+        // has a thumbnail or image URL, run Gemini Vision on the post's image against the store catalog!
         const refImgUrl =
-          params.referralContext?.imageUrl || params.referralContext?.thumbnailUrl;
+          effectiveReferral.imageUrl || effectiveReferral.thumbnailUrl;
         if (!preMatchedReferralProduct && refImgUrl) {
-          referralImageInline = await this.fetchImageUrlAsInlineData(refImgUrl, 3000);
+          referralImageInline = await this.fetchImageUrlAsInlineData(refImgUrl, 3500);
+          if (referralImageInline && allActiveProducts.length > 0) {
+            const visionPostMatch = await this.classifyAndMatchCustomerMedia({
+              mediaBase64: referralImageInline.base64,
+              mediaMimeType: referralImageInline.mimeType,
+              captionText: `${referralSearchText} ${strippedMessageText}`.trim(),
+              storeName,
+              currency,
+              products: allActiveProducts,
+              recentHistorySnippet: `${socialPlatformLabel} Post Referral`,
+            });
+            if (visionPostMatch?.matchedProductSku) {
+              preMatchedReferralProduct =
+                allActiveProducts.find(
+                  (p) =>
+                    p.sku.toLowerCase() === visionPostMatch.matchedProductSku!.toLowerCase()
+                ) || null;
+            }
+            if (!preMatchedReferralProduct && visionPostMatch?.matchedProductName) {
+              preMatchedReferralProduct =
+                allActiveProducts.find(
+                  (p) =>
+                    p.name.toLowerCase() ===
+                    visionPostMatch.matchedProductName!.toLowerCase()
+                ) ||
+                this.matchTenantProductByQuery(
+                  visionPostMatch.matchedProductName,
+                  allActiveProducts
+                );
+            }
+          }
         }
+
         if (preMatchedReferralProduct) {
+          executedTools.push(
+            `social_post_product_matched(${preMatchedReferralProduct.sku})`
+          );
           const resolvedImg = this.getOfficialProductImageUrl(
             preMatchedReferralProduct.name || preMatchedReferralProduct.sku,
             preMatchedReferralProduct.imageUrl,
@@ -1470,6 +1821,134 @@ STRICT RESPONSE RULES:
           replyText: securityBlockReply,
           executedTools: ["security_guardrail_blocked"],
           handoverTriggered: false,
+          voiceTranscript,
+          resolvedReferral: effectiveReferral,
+        });
+      }
+
+      // FAST-PATH DEDICATED SOCIAL MEDIA POST PRODUCT RESPONDER:
+      // When a customer comes through a Facebook, Instagram, or TikTok post that matches a store product
+      // (and isn't submitting a full delivery address order yet), answer directly and thoroughly about THAT exact product!
+      const looksLikeDirectOrderSubmission =
+        /\b(address|deliver to|no\.?\s*\d|road|street|lane|mawatha|ලිපිනය|පාර|මාවත)\b/i.test(
+          strippedMessageText
+        );
+
+      if (
+        hasReferral &&
+        preMatchedReferralProduct &&
+        !looksLikeDirectOrderSubmission
+      ) {
+        const apiKeyForSocial = process.env.GEMINI_API_KEY;
+        if (apiKeyForSocial && apiKeyForSocial !== "your_gemini_api_key") {
+          const langInstruction =
+            currentLang === "SINHALA" || currentLang === "SINGLISH"
+              ? "Reply 100% in polite, respectful, clear SINHALA script (සිංහල අකුරෙන්)."
+              : currentLang === "TAMIL" || currentLang === "TAMLISH"
+              ? "Reply 100% in polite, respectful, clear TAMIL script (தமிழில்)."
+              : "Reply in polite, respectful, clear ENGLISH.";
+
+          const socialDirectPrompt = `You are the polite, official Customer Support & Sales Assistant for "${storeName}" (Currency: ${currency}).
+${customInstructions ? `Store Context:\n${customInstructions}\n` : ""}
+The customer clicked through from our ${socialPlatformLabel} post and sent a message on WhatsApp!
+
+${socialPlatformLabel.toUpperCase()} POST DETAILS:
+${effectiveReferral?.headline ? `- Post Title: ${effectiveReferral.headline}\n` : ""}${
+            effectiveReferral?.body ? `- Post Caption: ${effectiveReferral.body}\n` : ""
+          }${effectiveReferral?.sourceUrl ? `- Post URL: ${effectiveReferral.sourceUrl}\n` : ""}
+CUSTOMER'S MESSAGE: "${
+            strippedMessageText ||
+            "Hello! Can I get more info on this?"
+          }" (Customer Name: ${params.customerName})
+
+EXACT FEATURED PRODUCT IN THIS ${socialPlatformLabel.toUpperCase()} POST:
+- Official Product Name: ${preMatchedReferralProduct.name}
+- SKU: ${preMatchedReferralProduct.sku}
+- Price: ${currency} ${preMatchedReferralProduct.sellingPrice.toLocaleString()}
+- Availability: ${preMatchedReferralProduct.currentStock > 0 ? "In Stock" : "Out of Stock"}
+${
+  isTrueHive
+    ? `- Official Product Link: ${this.getOfficialProductUrl(preMatchedReferralProduct.name, true)}\n`
+    : ""
+}- Product Description: ${preMatchedReferralProduct.description || "N/A"}
+- Detailed Knowledge Base: ${JSON.stringify(preMatchedReferralProduct.knowledgeBase || {})}
+
+STRICT INSTRUCTIONS:
+1. ${langInstruction}
+2. Greet the customer politely and IMMEDIATELY answer their question specifically about *${preMatchedReferralProduct.name}* (explain what it does, its key features & benefits mentioned in our product details and post, its exact price of ${currency} ${preMatchedReferralProduct.sellingPrice.toLocaleString()}, and its stock availability).
+3. NEVER say "I'm not sure which product you're referring to" and NEVER list other unrelated products! Do not link to service booking (/help-center) pages for physical gadgets (use the main store website URL only if appropriate).
+4. STRICTLY FORBIDDEN EMOJIS: NEVER use laughing, grinning, winking, sweating, or smiley face emojis (😅, 😂, 🤣, 😆, 😄, 😀, 😊, 😉, etc.). Keep a courteous, respectful tone.
+5. Keep each WhatsApp bubble concise (< 450 characters, 5-6 lines max); split into 2 bubbles using \`---BUBBLE---\` if needed.
+6. Politely ask at the end if they would like to place an order or need any additional information.`;
+
+          try {
+            const fastModels = [
+              "gemini-3.5-flash-lite",
+              "gemini-flash-lite-latest",
+              "gemini-3-flash-preview",
+            ];
+            const callSocialGen = async (model: string, timeoutMs: number) => {
+              const r = await fetch(
+                `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKeyForSocial}`,
+                {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    contents: [{ role: "user", parts: [{ text: socialDirectPrompt }] }],
+                    generationConfig: { temperature: 0.25, maxOutputTokens: 560 },
+                  }),
+                  signal: AbortSignal.timeout(timeoutMs),
+                }
+              );
+              if (!r.ok) throw new Error(`HTTP ${r.status}`);
+              const d: any = await r.json();
+              const txt = (d?.candidates?.[0]?.content?.parts || [])
+                .filter((p: any) => typeof p.text === "string" && !p.thought)
+                .map((p: any) => p.text)
+                .join("\n")
+                .trim();
+              if (!txt) throw new Error("Empty social post reply");
+              return txt;
+            };
+
+            let socialReplyText = "";
+            try {
+              socialReplyText = await Promise.any(
+                fastModels.slice(0, 2).map((m) => callSocialGen(m, 10000))
+              );
+            } catch {
+              socialReplyText = await callSocialGen(fastModels[2], 13000);
+            }
+
+            if (socialReplyText) {
+              return finalizeResult({
+                replyText: socialReplyText,
+                executedTools,
+                handoverTriggered: false,
+                productMediaCard,
+                matchedProductName: preMatchedReferralProduct.name,
+                resolvedReferral: effectiveReferral,
+                voiceTranscript,
+              });
+            }
+          } catch (e: any) {
+            this.logger.warn(`Direct social post AI reply fallback: ${e.message}`);
+          }
+        }
+
+        return finalizeResult({
+          replyText: this.buildDetailedProductExplanationFallback(
+            preMatchedReferralProduct,
+            storeName,
+            currency,
+            currentLang,
+            isTrueHive
+          ),
+          executedTools,
+          handoverTriggered: false,
+          productMediaCard,
+          matchedProductName: preMatchedReferralProduct.name,
+          resolvedReferral: effectiveReferral,
           voiceTranscript,
         });
       }
@@ -1879,11 +2358,11 @@ Value Bundles:
 Answer ONLY using "${storeName}" products. NEVER mention any unrelated company.`;
 
           const referralSystemBlock = hasReferral
-            ? `\n📣 FACEBOOK POST / AD REPLY RULE (HIGHEST PRIORITY):
-- The customer clicked WhatsApp directly from a Facebook Post / Ad published by "${storeName}"!
-- Read the [FACEBOOK POST / AD CONTEXT] carefully and answer their message DIRECTLY about the exact product, topic, or offer featured in that Facebook post!
+            ? `\n📣 SOCIAL MEDIA POST (${socialPlatformLabel.toUpperCase()}) REPLY RULE (HIGHEST PRIORITY):
+- The customer messaged directly from a ${socialPlatformLabel} Post / Reel / Video / Ad published by "${storeName}"!
+- Read the [${socialPlatformLabel.toUpperCase()} POST CONTEXT] carefully, semantically match its Sinhala/Tamil/English description to the exact product or service in ACTIVE STORE CATALOG INDEX, and answer DIRECTLY about that specific item!
 - Explain the featured product's details, benefits/features, price, and stock availability clearly and politely.
-- NEVER ask the customer "which product are you interested in?" when the Facebook post already refers to a specific product or topic!\n`
+- NEVER say "I'm not sure which product you're referring to" and NEVER dump an unrelated product list when the ${socialPlatformLabel} post refers to a specific product or service!\n`
             : "";
 
           const systemInstruction = `${storeBrandContext}
@@ -1938,10 +2417,10 @@ ${customInstructions ? `STORE OWNER CUSTOM INSTRUCTIONS:\n${customInstructions}\
           const userTurnParts: any[] = [];
           const contextBlocks: string[] = [];
 
-          if (hasReferral && params.referralContext) {
-            const ref = params.referralContext;
+          if (hasReferral && effectiveReferral) {
+            const ref = effectiveReferral;
             const refLines = [
-              `[FACEBOOK POST / AD CONTEXT — Customer replied directly to this Facebook ${
+              `[${socialPlatformLabel.toUpperCase()} POST CONTEXT — Customer replied directly to this ${socialPlatformLabel} ${
                 ref.sourceType || "post"
               }]:`,
               ref.headline ? `- Post Title / Page: ${ref.headline}` : "",
@@ -1968,7 +2447,7 @@ ${customInstructions ? `STORE OWNER CUSTOM INSTRUCTIONS:\n${customInstructions}\
 
             if (referralImageInline) {
               userTurnParts.push({
-                text: "[Thumbnail / Image from the Facebook Post the customer replied to]:",
+                text: `[Thumbnail / Image from the ${socialPlatformLabel} Post the customer replied to]:`,
               });
               userTurnParts.push({
                 inlineData: {
@@ -1997,8 +2476,9 @@ ${customInstructions ? `STORE OWNER CUSTOM INSTRUCTIONS:\n${customInstructions}\
           const promptBody = [
             ...contextBlocks,
             `Customer (${params.customerName}): ${
+              strippedMessageText ||
               effectiveIncomingMessage ||
-              "Can I please get full details and pricing about the product in this Facebook post?"
+              `Can I please get full details and pricing about the product in this ${socialPlatformLabel} post?`
             }`,
           ].join("\n\n");
 
@@ -2153,6 +2633,7 @@ ${customInstructions ? `STORE OWNER CUSTOM INSTRUCTIONS:\n${customInstructions}\
               orderSummary,
               bankTransferAlert,
               productMediaCard,
+              resolvedReferral: effectiveReferral,
               voiceTranscript,
             });
           }
@@ -2186,6 +2667,7 @@ ${customInstructions ? `STORE OWNER CUSTOM INSTRUCTIONS:\n${customInstructions}\
         orderSummary,
         bankTransferAlert,
         productMediaCard: productMediaCard || fallback.mediaCard,
+        resolvedReferral: effectiveReferral,
         voiceTranscript,
       });
     };
