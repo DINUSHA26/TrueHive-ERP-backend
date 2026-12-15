@@ -1627,19 +1627,23 @@ STRICT RESPONSE RULES:
                     headers: { "Content-Type": "application/json" },
                     body: JSON.stringify({
                       contents: [{ role: "user", parts: [{ text: productDetailPrompt }] }],
-                      generationConfig: { temperature: 0.25, maxOutputTokens: 550 },
+                      generationConfig: { temperature: 0.25, maxOutputTokens: 2048 },
                     }),
                     signal: AbortSignal.timeout(timeoutMs),
                   }
                 );
                 if (!r.ok) throw new Error(`HTTP ${r.status}`);
                 const d: any = await r.json();
+                const finishReason = d?.candidates?.[0]?.finishReason;
                 const txt = (d?.candidates?.[0]?.content?.parts || [])
                   .filter((p: any) => typeof p.text === "string" && !p.thought)
                   .map((p: any) => p.text)
                   .join("\n")
                   .trim();
                 if (!txt) throw new Error("Empty reply");
+                if (finishReason === "MAX_TOKENS") {
+                  throw new Error("Truncated reply (MAX_TOKENS)");
+                }
                 return txt;
               };
 
@@ -1897,19 +1901,23 @@ STRICT INSTRUCTIONS:
                   headers: { "Content-Type": "application/json" },
                   body: JSON.stringify({
                     contents: [{ role: "user", parts: [{ text: socialDirectPrompt }] }],
-                    generationConfig: { temperature: 0.25, maxOutputTokens: 560 },
+                    generationConfig: { temperature: 0.25, maxOutputTokens: 2048 },
                   }),
                   signal: AbortSignal.timeout(timeoutMs),
                 }
               );
               if (!r.ok) throw new Error(`HTTP ${r.status}`);
               const d: any = await r.json();
+              const finishReason = d?.candidates?.[0]?.finishReason;
               const txt = (d?.candidates?.[0]?.content?.parts || [])
                 .filter((p: any) => typeof p.text === "string" && !p.thought)
                 .map((p: any) => p.text)
                 .join("\n")
                 .trim();
               if (!txt) throw new Error("Empty social post reply");
+              if (finishReason === "MAX_TOKENS") {
+                throw new Error("Truncated social post reply (MAX_TOKENS)");
+              }
               return txt;
             };
 
@@ -2525,7 +2533,7 @@ ${customInstructions ? `STORE OWNER CUSTOM INSTRUCTIONS:\n${customInstructions}\
                   ...(allowTools
                     ? {}
                     : { toolConfig: { functionCallingConfig: { mode: "NONE" } } }),
-                  generationConfig: { temperature: 0.3, maxOutputTokens: 580 },
+                  generationConfig: { temperature: 0.3, maxOutputTokens: 2048 },
                 }),
                 signal: AbortSignal.timeout(timeoutMs),
               }
@@ -2533,6 +2541,7 @@ ${customInstructions ? `STORE OWNER CUSTOM INSTRUCTIONS:\n${customInstructions}\
 
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
             const data: any = await res.json();
+            const finishReason = data?.candidates?.[0]?.finishReason;
             const parts: any[] = data?.candidates?.[0]?.content?.parts || [];
             if (parts.length === 0) throw new Error("Empty parts");
 
@@ -2545,6 +2554,9 @@ ${customInstructions ? `STORE OWNER CUSTOM INSTRUCTIONS:\n${customInstructions}\
 
             if (fnCallParts.length === 0 && !textReply) {
               throw new Error("No text or functionCall");
+            }
+            if (fnCallParts.length === 0 && finishReason === "MAX_TOKENS") {
+              throw new Error("Truncated agent reply (MAX_TOKENS)");
             }
 
             return { model, parts, fnCallParts, textReply };

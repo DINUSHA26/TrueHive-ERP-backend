@@ -699,7 +699,10 @@ export class WhatsappService {
         .map((c) => c.trim())
         .filter(Boolean);
       if (explicitChunks.length > 1) {
-        return explicitChunks.slice(0, 4);
+        if (explicitChunks.length > 4) {
+          return [...explicitChunks.slice(0, 3), explicitChunks.slice(3).join("\n\n")];
+        }
+        return explicitChunks;
       }
     }
 
@@ -747,7 +750,10 @@ export class WhatsappService {
       const slice = lines.slice(i, i + chunkSize).join("\n").trim();
       if (slice) lineBubbles.push(slice);
     }
-    return lineBubbles.slice(0, 3);
+    if (lineBubbles.length > 3) {
+      return [lineBubbles[0], lineBubbles[1], lineBubbles.slice(2).join("\n")];
+    }
+    return lineBubbles;
   }
 
   async sendImageMessage(
@@ -1523,24 +1529,30 @@ export class WhatsappService {
 
         if (i === 0 && aiResult.productMediaCard?.imageUrl) {
           const imgUrl = aiResult.productMediaCard.imageUrl;
+          const fitsInImageCaption = bubbleText.length <= 980;
+          const captionToSend = fitsInImageCaption
+            ? bubbleText
+            : aiResult.productMediaCard.caption || aiResult.productMediaCard.name;
           const imgRes = await this.sendImageMessage(
             customerPhone,
             imgUrl,
-            bubbleText,
+            captionToSend,
             resolvedTenantId,
             graphBaseUrl
           );
           if (imgRes.success) {
-            const crmImgContent = `📎 [IMAGE: ${aiResult.productMediaCard.name}]\n${imgUrl}\n${bubbleText}`;
+            const crmImgContent = `📎 [IMAGE: ${aiResult.productMediaCard.name}]\n${imgUrl}\n${captionToSend}`;
             sentBubbles.push({
-              text: bubbleText,
+              text: captionToSend,
               crmContent: crmImgContent,
               msgType: "IMAGE",
               mediaUrl: imgUrl,
               waMessageId: imgRes.waMessageId,
               success: true,
             });
-            continue;
+            if (fitsInImageCaption) {
+              continue;
+            }
           }
         }
 
