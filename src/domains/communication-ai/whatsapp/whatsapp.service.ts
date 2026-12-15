@@ -688,7 +688,7 @@ export class WhatsappService {
   private splitIntoCleanBubbles(rawText: string): string[] {
     if (!rawText) return [];
 
-    const normalized = rawText
+    let normalized = rawText
       .replace(/\r\n/g, "\n")
       .replace(/([^\n])\s*•\s+/g, "$1\n• ")
       .trim();
@@ -704,6 +704,7 @@ export class WhatsappService {
         }
         return explicitChunks;
       }
+      normalized = explicitChunks[0] || "";
     }
 
     if (normalized.includes("━━━━━━")) {
@@ -711,7 +712,7 @@ export class WhatsappService {
     }
 
     const lines = normalized.split("\n");
-    if (normalized.length <= 480 && lines.length <= 9) {
+    if (normalized.length <= 560 && lines.length <= 10) {
       return [normalized];
     }
 
@@ -727,8 +728,8 @@ export class WhatsappService {
         if (!current) {
           current = para;
         } else if (
-          current.length + para.length + 2 <= 440 &&
-          current.split("\n").length + para.split("\n").length <= 8
+          current.length + para.length + 2 <= 580 &&
+          current.split("\n").length + para.split("\n").length <= 10
         ) {
           current = `${current}\n\n${para}`;
         } else {
@@ -744,7 +745,7 @@ export class WhatsappService {
       return bubbles;
     }
 
-    const chunkSize = Math.ceil(lines.length / (lines.length > 14 ? 3 : 2));
+    const chunkSize = Math.ceil(lines.length / (lines.length > 16 ? 3 : 2));
     const lineBubbles: string[] = [];
     for (let i = 0; i < lines.length; i += chunkSize) {
       const slice = lines.slice(i, i + chunkSize).join("\n").trim();
@@ -1524,8 +1525,16 @@ export class WhatsappService {
         success: boolean;
       }> = [];
 
+      const delayMs = (ms: number) =>
+        new Promise<void>((resolve) => setTimeout(resolve, ms));
+
       for (let i = 0; i < replyBubbles.length; i++) {
         const bubbleText = replyBubbles[i];
+
+        if (i > 0 && sentBubbles.length > 0) {
+          const prevWasImage = sentBubbles[sentBubbles.length - 1]?.msgType === "IMAGE";
+          await delayMs(prevWasImage ? 650 : 350);
+        }
 
         if (i === 0 && aiResult.productMediaCard?.imageUrl) {
           const imgUrl = aiResult.productMediaCard.imageUrl;
@@ -1553,6 +1562,7 @@ export class WhatsappService {
             if (fitsInImageCaption) {
               continue;
             }
+            await delayMs(650);
           }
         }
 
@@ -1579,10 +1589,12 @@ export class WhatsappService {
         success: false,
       };
 
+      const baseOutboundMs = Date.now();
+
       await Promise.all([
         Promise.all([
           this.prisma.chatMessage.createMany({
-            data: sentBubbles.map((b) => ({
+            data: sentBubbles.map((b, idx) => ({
               chatRoomId: chatRoom.id,
               waMessageId: b.waMessageId,
               direction: "OUTBOUND",
@@ -1591,16 +1603,17 @@ export class WhatsappService {
               content: b.crmContent,
               mediaUrl: b.mediaUrl,
               aiToolCalls: aiResult.executedTools,
+              createdAt: new Date(baseOutboundMs + idx * 50),
             })),
           }),
           this.prisma.chatRoom.update({
             where: { id: chatRoom.id },
             data: {
               lastMessageText: lastBubble.text,
-              lastMessageAt: new Date(),
+              lastMessageAt: new Date(baseOutboundMs + sentBubbles.length * 50),
             },
           }),
-        ]).then(() => {
+        ]).then(async () => {
           this.realtime
             .broadcastChat(
               "ai-typing",
@@ -1609,7 +1622,7 @@ export class WhatsappService {
             )
             .catch(() => {});
           for (const b of sentBubbles) {
-            this.realtime
+            await this.realtime
               .broadcastChat(
                 "message-sent",
                 {

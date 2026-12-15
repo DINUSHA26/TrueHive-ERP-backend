@@ -56,7 +56,7 @@ export class CrmService {
               createdAt: true,
               aiToolCalls: true,
             },
-            orderBy: { createdAt: "desc" },
+            orderBy: [{ createdAt: "desc" }, { id: "desc" }],
             take: 60,
           },
         },
@@ -278,7 +278,7 @@ export class CrmService {
       include: {
         messages: {
           take: 60,
-          orderBy: { createdAt: "desc" },
+          orderBy: [{ createdAt: "desc" }, { id: "desc" }],
         },
       },
     });
@@ -330,7 +330,7 @@ export class CrmService {
       include: {
         messages: {
           take: 60,
-          orderBy: { createdAt: "desc" },
+          orderBy: [{ createdAt: "desc" }, { id: "desc" }],
         },
       },
     });
