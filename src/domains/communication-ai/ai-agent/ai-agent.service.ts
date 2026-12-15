@@ -1090,7 +1090,9 @@ Respond ONLY with valid JSON in this exact schema:
       : [];
     const tagline = typeof kb.tagline === "string" ? kb.tagline.trim() : "";
     const description = (product.description || tagline || "").trim();
-    const productUrl = this.getOfficialProductUrl(product.name || product.sku, isTrueHive);
+    const productUrl =
+      (typeof kb.productUrl === "string" && kb.productUrl.trim()) ||
+      this.getOfficialProductUrl(product.name || product.sku, isTrueHive);
 
     const bullets =
       benefitsList.length > 0
@@ -2120,6 +2122,14 @@ STRICT INSTRUCTIONS:
             };
           }
 
+          const kbProductUrl =
+            product.knowledgeBase &&
+            typeof product.knowledgeBase === "object" &&
+            typeof (product.knowledgeBase as any).productUrl === "string" &&
+            (product.knowledgeBase as any).productUrl.trim()
+              ? (product.knowledgeBase as any).productUrl.trim()
+              : undefined;
+
           executedTools.push(`get_product_knowledge('${product.sku}')`);
           return JSON.stringify({
             found: true,
@@ -2131,7 +2141,13 @@ STRICT INSTRUCTIONS:
             ...(isTrueHive
               ? {
                   officialWebsite: "https://truehive.lk/",
-                  productUrl: this.getOfficialProductUrl(product.name || product.sku, true),
+                  productUrl:
+                    kbProductUrl || this.getOfficialProductUrl(product.name || product.sku, true),
+                }
+              : kbProductUrl
+              ? {
+                  officialWebsite: new URL(kbProductUrl).origin + "/",
+                  productUrl: kbProductUrl,
                 }
               : {}),
             imageUrl: resolvedImg,
