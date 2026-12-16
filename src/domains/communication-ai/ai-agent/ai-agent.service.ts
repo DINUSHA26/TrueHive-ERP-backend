@@ -500,11 +500,9 @@ export class AiAgentService {
   }
 
   private getSalesGenerationModels(): { primaryModel: string; fallbackModels: string[] } {
-    const configured = (process.env.GEMINI_MODEL || "gemini-2.5-flash").trim();
-    const fallbacks = ["gemini-3-flash-preview", "gemini-flash-lite-latest"].filter(
-      (m) => m !== configured
-    );
-    return { primaryModel: configured, fallbackModels: fallbacks };
+    const primaryModel = "gemini-3.5-flash-lite";
+    const fallbackModels = ["gemini-flash-lite-latest", "gemini-3-flash-preview"];
+    return { primaryModel, fallbackModels };
   }
 
   private formatStructuredProductDossier(
