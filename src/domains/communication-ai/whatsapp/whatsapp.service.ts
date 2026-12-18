@@ -757,6 +757,20 @@ export class WhatsappService {
     return lineBubbles;
   }
 
+  private normalizeWhatsAppImageUrl(rawUrl: string): string {
+    if (!rawUrl) return "";
+    let clean = rawUrl.trim();
+    if (clean.includes("res.cloudinary.com") && clean.includes("/upload/")) {
+      clean = clean.replace(/\.webp(\?.*)?$/i, ".jpg$1");
+      if (!/\/upload\/[^/]*f_jpg/i.test(clean)) {
+        clean = clean.replace("/upload/", "/upload/f_jpg,q_auto:good/");
+      }
+    } else {
+      clean = clean.replace(/\.webp$/i, ".jpg");
+    }
+    return clean;
+  }
+
   async sendImageMessage(
     toPhone: string,
     imageUrl: string,
@@ -776,6 +790,7 @@ export class WhatsappService {
     }
 
     const cleanPhone = this.normalizePhone(toPhone);
+    const safeImageUrl = this.normalizeWhatsAppImageUrl(imageUrl);
     const url = `${creds.graphBaseUrl}/${this.defaultApiVersion}/${creds.phoneNumberId}/messages`;
 
     try {
@@ -791,11 +806,11 @@ export class WhatsappService {
           to: cleanPhone,
           type: "image",
           image: {
-            link: imageUrl,
+            link: safeImageUrl,
             ...(caption ? { caption: caption.slice(0, 1000) } : {}),
           },
         }),
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(10000),
       });
 
       const data: any = await res.json().catch(() => ({}));
@@ -820,6 +835,170 @@ export class WhatsappService {
         waMessageId: `mock-img-err-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       };
     }
+  }
+
+  async sendDocumentMessage(
+    toPhone: string,
+    documentUrl: string,
+    filename?: string,
+    caption?: string,
+    explicitTenantId?: string | null,
+    overrideGraphBaseUrl?: string
+  ): Promise<{ success: boolean; waMessageId: string }> {
+    const creds = await this.resolveTenantCredentials(
+      explicitTenantId,
+      overrideGraphBaseUrl
+    );
+    if (!creds.isConfigured) {
+      return {
+        success: false,
+        waMessageId: `sim-doc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      };
+    }
+
+    const cleanPhone = this.normalizePhone(toPhone);
+    const url = `${creds.graphBaseUrl}/${this.defaultApiVersion}/${creds.phoneNumberId}/messages`;
+
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${creds.accessToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          messaging_product: "whatsapp",
+          recipient_type: "individual",
+          to: cleanPhone,
+          type: "document",
+          document: {
+            link: documentUrl,
+            ...(filename ? { filename } : {}),
+            ...(caption ? { caption: caption.slice(0, 1000) } : {}),
+          },
+        }),
+        signal: AbortSignal.timeout(10000),
+      });
+
+      const data: any = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        this.logger.error(
+          `Meta Document Send Error (${res.status}) [Tenant ${creds.tenantId}]: ${JSON.stringify(data)}`
+        );
+        return {
+          success: false,
+          waMessageId: `mock-doc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        };
+      }
+
+      const waMessageId =
+        data.messages?.[0]?.id ||
+        `wamid.doc.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`;
+      return { success: true, waMessageId };
+    } catch (err: any) {
+      this.logger.error(`Failed to send WhatsApp document message: ${err.message}`);
+      return {
+        success: false,
+        waMessageId: `mock-doc-err-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      };
+    }
+  }
+
+  /**
+   * Process real-time Meta WhatsApp Cloud API delivery & read (seen / blue tick) status webhooks.
+   * Monotonically progresses: FAILED < SENT < DELIVERED < READ and broadcasts live updates via Socket.IO.
+   */
+  async processStatusUpdates(
+    statuses: Array<{ id?: string; status?: string; recipient_id?: string }>,
+    phoneNumberId?: string | null,
+    wabaId?: string | null
+  ): Promise<{ updated: number }> {
+    if (!Array.isArray(statuses) || statuses.length === 0) {
+      return { updated: 0 };
+    }
+
+    const resolvedTenantId =
+      TenantContext.getTenantId() ||
+      (await this.resolveTenantIdFromWebhook(phoneNumberId, wabaId));
+
+    const rank: Record<string, number> = {
+      FAILED: 0,
+      SENT: 1,
+      DELIVERED: 2,
+      READ: 3,
+    };
+
+    const normalizeStatus = (raw?: string): "SENT" | "DELIVERED" | "READ" | "FAILED" | null => {
+      const s = String(raw || "").toLowerCase().trim();
+      if (s === "read") return "READ";
+      if (s === "delivered") return "DELIVERED";
+      if (s === "sent") return "SENT";
+      if (s === "failed") return "FAILED";
+      return null;
+    };
+
+    let updated = 0;
+
+    const runUpdates = async () => {
+      for (const st of statuses) {
+        const waMessageId = st?.id ? String(st.id).trim() : "";
+        const nextStatus = normalizeStatus(st?.status);
+        if (!waMessageId || !nextStatus) continue;
+
+        try {
+          const existing = await this.prisma.chatMessage.findUnique({
+            where: { waMessageId },
+            select: {
+              id: true,
+              chatRoomId: true,
+              deliveryStatus: true,
+              chatRoom: { select: { tenantId: true } },
+            },
+          });
+          if (!existing) continue;
+
+          const currentRank = rank[existing.deliveryStatus || "SENT"] ?? 1;
+          const nextRank = rank[nextStatus] ?? 1;
+
+          // Never downgrade READ -> DELIVERED or DELIVERED -> SENT on out-of-order Meta webhooks
+          if (nextStatus !== "FAILED" && nextRank <= currentRank) {
+            continue;
+          }
+
+          await this.prisma.chatMessage.update({
+            where: { id: existing.id },
+            data: { deliveryStatus: nextStatus },
+          });
+          updated += 1;
+
+          const targetTenantId = existing.chatRoom?.tenantId || resolvedTenantId || undefined;
+          await this.realtime
+            .broadcastChat(
+              "message-status",
+              {
+                chatRoomId: existing.chatRoomId,
+                messageId: existing.id,
+                waMessageId,
+                status: nextStatus,
+              },
+              targetTenantId
+            )
+            .catch(() => {});
+        } catch (err: any) {
+          this.logger.warn(
+            `Failed to apply WhatsApp status (${nextStatus}) for ${waMessageId}: ${err.message}`
+          );
+        }
+      }
+    };
+
+    if (resolvedTenantId) {
+      await TenantContext.run({ tenantId: resolvedTenantId }, runUpdates);
+    } else {
+      await runUpdates();
+    }
+
+    return { updated };
   }
 
   async sendMessage(
@@ -1603,6 +1782,7 @@ export class WhatsappService {
               content: b.crmContent,
               mediaUrl: b.mediaUrl,
               aiToolCalls: aiResult.executedTools,
+              deliveryStatus: b.success ? "SENT" : "FAILED",
               createdAt: new Date(baseOutboundMs + idx * 50),
             })),
           }),

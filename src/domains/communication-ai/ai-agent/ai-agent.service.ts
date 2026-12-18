@@ -375,7 +375,16 @@ export class AiAgentService {
     isTrueHive = true
   ): string {
     if (dbImageUrl && dbImageUrl.startsWith("http")) {
-      return dbImageUrl.replace(/\.webp$/i, ".jpg");
+      let cleanUrl = dbImageUrl.trim();
+      if (cleanUrl.includes("res.cloudinary.com") && cleanUrl.includes("/upload/")) {
+        cleanUrl = cleanUrl.replace(/\.webp(\?.*)?$/i, ".jpg$1");
+        if (!/\/upload\/[^/]*f_jpg/i.test(cleanUrl)) {
+          cleanUrl = cleanUrl.replace("/upload/", "/upload/f_jpg,q_auto:good/");
+        }
+      } else {
+        cleanUrl = cleanUrl.replace(/\.webp$/i, ".jpg");
+      }
+      return cleanUrl;
     }
     if (!isTrueHive) return "";
     const s = (nameOrSku || "").toLowerCase();
@@ -1379,7 +1388,10 @@ TEXT: <transcribed text>`,
 
       const langMatch = rawText.match(/LANG:\s*(SINHALA|ENGLISH|TAMIL)/i);
       const textMatch = rawText.match(/TEXT:\s*([\s\S]+)/i);
-      const transcript = (textMatch ? textMatch[1] : rawText).trim();
+      const transcript = (textMatch ? textMatch[1] : rawText)
+        .replace(/\r?\n+/g, " ")
+        .replace(/\s{2,}/g, " ")
+        .trim();
       let detectedLang: DetectedLanguage = "SINHALA";
       if (langMatch) {
         const l = langMatch[1].toUpperCase();
@@ -1650,7 +1662,7 @@ TEXT: <transcribed text>`,
       }
 
       let effectiveIncomingMessage = (params.incomingMessage || "").trim();
-      const { referral: effectiveReferral, strippedMessageText } =
+      let { referral: effectiveReferral, strippedMessageText } =
         await this.resolveEffectiveSocialReferral(
           effectiveIncomingMessage,
           params.referralContext
@@ -1685,6 +1697,7 @@ TEXT: <transcribed text>`,
         if (voiceRes?.transcript) {
           voiceTranscript = voiceRes.transcript;
           effectiveIncomingMessage = voiceRes.transcript;
+          strippedMessageText = voiceRes.transcript;
           currentLang = voiceRes.detectedLang;
           executedTools.push(`voice_transcribed(${currentLang})`);
         } else {
@@ -2693,37 +2706,66 @@ Answer ONLY using "${storeName}" products. NEVER mention any unrelated company.$
 - NEVER say "I'm not sure which product you're referring to" and NEVER dump an unrelated product list when the ${socialPlatformLabel} post refers to a specific product or service!\n`
             : "";
 
+          const rawHistory = (recentChatRoom?.messages || [])
+            .slice()
+            .reverse()
+            .filter(
+              (m) =>
+                m.content &&
+                m.content !== params.incomingMessage &&
+                m.content !== effectiveIncomingMessage
+            )
+            .slice(-10);
+
+          const isOngoingConversation = rawHistory.length > 0;
+          const alreadyAskedForOrderDetails = rawHistory.some(
+            (m) =>
+              m.direction === "OUTBOUND" &&
+              /(full name|delivery address|සම්පූර්ණ නම|බෙදාහැරීමේ ලිපිනය|cash on delivery|islandwide|place your order|ඇණවුම් කිරීමට)/i.test(
+                m.content || ""
+              )
+          );
+          const customerExplicitlyAsksToOrder = this.isOrderOrDeliveryProcessInquiry(
+            strippedMessageText || effectiveIncomingMessage
+          );
+
+          const ongoingConversationGuardrail = isOngoingConversation
+            ? `\n💬 ONGOING CONVERSATION & ANTI-NAGGING POLICY (HIGHEST PRIORITY FOR THIS TURN):
+- This is a CONTINUING conversation (${rawHistory.length} prior messages already exchanged).
+- **DO NOT greet the customer again!** NEVER start with "Hello [Name]!", "Welcome to...", or "ආයුබෝවන් [Name]!" — jump straight into answering their exact question warmly and naturally.
+- **DO NOT nag, pressure, or repeatedly ask for Name / Delivery Address / Phone Number or repeat the Islandwide Delivery / COD sales pitch!**${
+                alreadyAskedForOrderDetails && !customerExplicitlyAsksToOrder
+                  ? " You ALREADY mentioned ordering / delivery / COD earlier in this chat — DO NOT repeat the order form or ask them to send their name, address, or phone number in this reply! Just focus 100% on answering their exact question helpfully and conversationally."
+                  : " Only ask for Name/Address/Phone when the customer explicitly indicates they are ready to place an order."
+              }
+- **IF THIS IS A VOICE MESSAGE:** Answer the EXACT specific question spoken in the customer's voice message transcript directly — never give a generic "we received your voice note" reply!
+- **IF CUSTOMER ASKS FOR REAL / LIVE PHOTOS OR ACTUAL VIDEOS** (e.g. "real photos", "රියල් ෆොටෝස්", "actual video"): Do NOT ignore their request and do NOT ask for order details! Call \`get_product_knowledge\` to attach the official product photo if helpful, and honestly, politely let them know that our team will share real/live photos or a short video of the actual unit right here in this chat shortly!\n`
+            : "";
+
           const systemInstruction = `${storeBrandContext}
 ${catalogOverview}
-${customInstructions ? `STORE OWNER CUSTOM INSTRUCTIONS:\n${customInstructions}\n` : ""}${referralSystemBlock}
-🎯 CONSULTATIVE WHATSAPP SALES & CONVERSATION-BUILDING PLAYBOOK (CRITICAL):
-Your goal is NOT just to give a short 2-line answer — most WhatsApp shoppers drop off after 1 message if given dry replies or robotic closers! Act like a warm, helpful, high-converting human sales specialist who gives rich, reassuring answers AND builds a natural back-and-forth conversation that guides the customer smoothly into placing an order:
+${customInstructions ? `STORE OWNER CUSTOM INSTRUCTIONS:\n${customInstructions}\n` : ""}${referralSystemBlock}${ongoingConversationGuardrail}
+🎯 CONSULTATIVE WHATSAPP SALES & CONVERSATION-BUILDING PLAYBOOK:
+Act like a warm, genuinely helpful, non-pushy human sales specialist:
 
-1. **WHEN ASKED FOR PRODUCT PRICE OR DETAILS (e.g. "Can I get the price and details...", "Price?", "Wisthara ewanna"):**
+1. **FIRST-TIME PRODUCT PRICE / DETAILS INQUIRY (only when this is a NEW inquiry, not an ongoing Q&A):**
    - Always call \`get_product_knowledge\` first (unless full product knowledge is already in context) so you have verified features, benefits, warranty, usage, specs, and official product photo.
-   - Structure into **3 clean WhatsApp bubbles** separated by \`---BUBBLE---\`:
-     * **Bubble 1:** Warm greeting + engaging 1–2 sentence hook about the product + clear facts (**Price**, **Stock Status**, and **Warranty / Guarantee** if in Knowledge Base).
-     * **Bubble 2:** **4 to 6 rich, easy-to-scan bullet points** (\`•\`) explaining key features, practical real-life benefits, how it works/is used, and specs + Official Product Web Page URL (if available).
-     * **Bubble 3:** Proactively reassure them that we offer **🚚 Islandwide Doorstep Delivery across Sri Lanka** with **💵 Cash on Delivery (COD)** & **🏦 Bank Transfer** options! End with a **warm, relevant conversational question** (e.g., asking if it's a gift / who it's for / which town they need delivery to) PLUS a zero-friction next step (e.g., *"Simply reply **'Order'** or share your **Full Name, Delivery Address & Contact Number** right here to reserve yours via Cash on Delivery!"*).
+   - Structure into **2 to 3 clean WhatsApp bubbles** separated by \`---BUBBLE---\`:
+     * **Bubble 1:** Warm greeting + engaging 1–2 sentence hook + clear facts (**Price**, **Stock Status**, **Warranty**).
+     * **Bubble 2:** **4 to 6 rich, easy-to-scan bullet points** (\`•\`) explaining key features, practical benefits, how it works, specs + Official Product Link (if available).
+     * **Bubble 3:** Briefly mention **🚚 Islandwide Delivery** & **💵 Cash on Delivery (COD) / Bank Transfer** availability, and end with 1 warm, relaxed conversational question (never pushy).
 
 2. **WHEN ASKED "HOW CAN I PLACE AN ORDER?" / DELIVERY / COD / PAYMENT:**
-   - Directly confirm **Yes! We offer safe Islandwide Doorstep Courier Delivery across Sri Lanka 🚚** (following any store-specific delivery rules without inventing unverified fees).
-   - If the chat/post is about a specific product, still include its **Name, Price, Stock, Warranty, and 3–4 standout feature bullets** so their excitement stays high!
-   - Clearly explain our 2 payment options (**1. Cash on Delivery (COD)** — pay at your doorstep when delivered; **2. Bank Transfer** — transfer & upload slip photo here) and list the **4 simple details** to send right here on WhatsApp:
-     1️⃣ *Full Name*
-     2️⃣ *Delivery Address (with Town/City)*
-     3️⃣ *Contact Phone Number*
-     4️⃣ *Quantity & Payment Preference (COD or Bank Transfer)*
-   - End with an easy micro-commitment question like: *"Would you prefer **Cash on Delivery (COD)**, and which **town/city** should we deliver to?"*
+   - Directly confirm **Yes! Islandwide Doorstep Courier Delivery across Sri Lanka 🚚** (following store rules without inventing unverified fees).
+   - Explain **Cash on Delivery (COD)** & **Bank Transfer** options clearly, and list the simple details needed (**Full Name, Delivery Address with Town, Contact Phone Number, Quantity & COD/Bank Transfer**).
 
-3. **STEP-BY-STEP MULTI-TURN ORDER CLOSING (BUILDING CONVERSATION MOMENTUM):**
-   - NEVER use dead-end robotic closers like *"Would you like to place an order, or do you need any additional information?"*. Always ask a natural, easy-to-answer human follow-up question!
-   - If the customer replies with buying intent (*"Yes"*, *"Order"*, *"COD"*, *"I want one"*, *"Mata ekak one"*) without their address yet: warmly celebrate/confirm the product & price in 1 crisp bubble and ask neatly for their **Full Name, Complete Delivery Address (with Town), and Contact Phone Number**.
-   - If the customer gives partial details (e.g., only their **Town** like *"Kandy"* or *"Maharagama"*, or asks delivery time to their town): warmly confirm delivery & COD availability to their town, and ask ONLY for the remaining details (**Full Name** + **House/Street Address**) to confirm their order immediately!
-   - Combine details across recent chat turns! Once you have the **Product** (from current message or recent chat history), **Customer Name** (from message or WhatsApp profile), and **Complete Delivery Address**, immediately call \`create_whatsapp_order\` (default quantity = 1, default paymentMethod = "COD" unless Bank Transfer was requested).
+3. **NATURAL MULTI-TURN Q&A & RESPECTFUL ORDER CLOSING:**
+   - When the customer asks follow-up questions (authenticity/original vs copy, warranty, specs, real photos, how it works, delivery time, etc.): answer THAT EXACT QUESTION directly, clearly, and honestly in **1 or 2 crisp bubbles** — NEVER pester them with "send your Name, Address, Phone Number" on every turn!
+   - Only ask for order details (**Full Name, Complete Delivery Address with Town, Contact Phone Number**) when the customer explicitly signals they want to order (*"Yes"*, *"Order"*, *"COD"*, *"I want one"*, *"Mata ekak ganna one"*).
+   - Combine details across recent chat turns! Once you have the **Product** (from current message or chat history), **Customer Name**, and **Complete Delivery Address**, immediately call \`create_whatsapp_order\` (default quantity = 1, default paymentMethod = "COD" unless Bank Transfer was requested).
 
 4. **CATEGORY OR BROWSING QUESTIONS (e.g. "TOYS", "Other gadgets", "What else do you have?", "Monada thiyenne?"):**
-   - Do NOT just repeat the single previous product pitch! Call \`search_products_and_live_stock('all')\` (or check \`ACTIVE STORE CATALOG INDEX\`), showcase all matching products in that category (or other popular store items with prices & 1-line highlights), and ask what type of item or recipient they are shopping for so you can recommend the best fit.
+   - Call \`search_products_and_live_stock('all')\` (or check \`ACTIVE STORE CATALOG INDEX\`), showcase matching products with prices & 1-line highlights, and ask what they are looking for.
 
 🤝 STRICT POLITE & PROFESSIONAL TONE POLICY:
 - Always reply in a polite, respectful, courteous, and warm customer-service manner (ආචාරශීලී සහ සුහදශීලී ලෙස / courteous & warm English or Tamil).
@@ -2739,25 +2781,14 @@ Your goal is NOT just to give a short 2-line answer — most WhatsApp shoppers d
 
 📱 WHATSAPP MULTI-BUBBLE FORMATTING RULE:
 - Use WhatsApp single-asterisk \`*bold*\` formatting (never Markdown \`**bold**\`).
-- For full product/ordering inquiries, split cleanly into **2 or 3 bubbles** separated by \`---BUBBLE---\` (each bubble ~250–650 chars, up to 8–10 scannable lines).
-- For quick follow-up turns (e.g. collecting a missing address detail), keep it warm and focused in **1 or 2 crisp bubbles**.
+- For first-time full product/ordering inquiries, split cleanly into **2 or 3 bubbles** separated by \`---BUBBLE---\`.
+- For ongoing Q&A follow-ups, keep it natural, direct, and focused in **1 or 2 crisp bubbles**.
 
 🛠️ TOOL CALLING & ORDERS:
 - NEVER invent product prices or specifications — call \`get_product_knowledge\` (or use verified product data in context) for full features, specs, warranty, and official product photos.
 - Never paste raw Cloudinary image URLs or \`📎 [IMAGE: ...]\` tags in your reply text.
 - COD: call \`create_whatsapp_order\` with paymentMethod="COD" once customer supplies Complete Delivery Address (and Name/Product).
 - Bank Transfer: call \`create_whatsapp_order\` with paymentMethod="BANK_TRANSFER" and politely instruct the customer to upload their bank slip so our staff team can review and confirm the order. Include \`formattedReceipt\` verbatim!`;
-
-          const rawHistory = (recentChatRoom?.messages || [])
-            .slice()
-            .reverse()
-            .filter(
-              (m) =>
-                m.content &&
-                m.content !== params.incomingMessage &&
-                m.content !== effectiveIncomingMessage
-            )
-            .slice(-8);
 
           const contents: Record<string, unknown>[] = [];
           for (const msg of rawHistory) {
@@ -2830,13 +2861,17 @@ Your goal is NOT just to give a short 2-line answer — most WhatsApp shoppers d
             );
           }
 
+          const customerMessageForModel =
+            voiceTranscript ||
+            strippedMessageText ||
+            effectiveIncomingMessage ||
+            `Can I please get full details and pricing about the product in this ${socialPlatformLabel} post?`;
+
           const promptBody = [
             ...contextBlocks,
-            `Customer (${params.customerName}): ${
-              strippedMessageText ||
-              effectiveIncomingMessage ||
-              `Can I please get full details and pricing about the product in this ${socialPlatformLabel} post?`
-            }`,
+            voiceTranscript
+              ? `Customer (${params.customerName}) [Voice Message Transcript — answer THIS exact question directly]: "${customerMessageForModel}"`
+              : `Customer (${params.customerName}): ${customerMessageForModel}`,
           ].join("\n\n");
 
           userTurnParts.push({ text: promptBody });

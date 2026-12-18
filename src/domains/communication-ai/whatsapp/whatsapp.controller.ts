@@ -28,6 +28,20 @@ function parseInboundWebhookPayload(body: any) {
   let matchedEntry = body?.entry?.[0];
   let matchedValue = matchedEntry?.changes?.[0]?.value;
 
+  // Collect all delivery/read status updates across webhook entries/changes
+  const allStatuses: Array<{ id?: string; status?: string; recipient_id?: string }> = [];
+  if (Array.isArray(body?.entry)) {
+    for (const e of body.entry) {
+      if (Array.isArray(e?.changes)) {
+        for (const ch of e.changes) {
+          if (Array.isArray(ch?.value?.statuses)) {
+            allStatuses.push(...ch.value.statuses);
+          }
+        }
+      }
+    }
+  }
+
   // Scan all batched Meta webhook entries/changes to locate an actual inbound message
   if (Array.isArray(body?.entry)) {
     outer: for (const e of body.entry) {
@@ -48,8 +62,13 @@ function parseInboundWebhookPayload(body: any) {
   const phoneNumberId =
     value?.metadata?.phone_number_id || body?.phoneNumberId || null;
 
-  if (value?.statuses && !value?.messages) {
-    return { statusOnly: true, phoneNumberId, wabaId };
+  if ((value?.statuses || allStatuses.length > 0) && !value?.messages) {
+    return {
+      statusOnly: true,
+      phoneNumberId: phoneNumberId ? String(phoneNumberId) : null,
+      wabaId,
+      statuses: allStatuses.length > 0 ? allStatuses : value?.statuses || [],
+    };
   }
 
   const isMeta = Boolean(value?.messages?.[0]);
@@ -179,6 +198,7 @@ function parseInboundWebhookPayload(body: any) {
 
   return {
     statusOnly: false,
+    statuses: allStatuses,
     tenantId: body?.tenantId || null,
     phoneNumberId: phoneNumberId ? String(phoneNumberId) : null,
     wabaId,
@@ -260,8 +280,13 @@ export class WhatsappController {
   })
   async handleInbound(@Body() body: any) {
     const parsed = parseInboundWebhookPayload(body);
+    if (Array.isArray(parsed.statuses) && parsed.statuses.length > 0) {
+      await this.whatsappService
+        .processStatusUpdates(parsed.statuses, parsed.phoneNumberId, parsed.wabaId)
+        .catch(() => {});
+    }
     if (parsed.statusOnly) {
-      return { status: "status_acknowledged" };
+      return { status: "status_acknowledged", updated: parsed.statuses?.length || 0 };
     }
 
     if (!parsed.customerPhone || !hasActionableInboundPayload(parsed)) {
@@ -330,7 +355,14 @@ export class WhatsappConfigController {
   @Post("webhook")
   async handleInboundAlias(@Body() body: any) {
     const parsed = parseInboundWebhookPayload(body);
-    if (parsed.statusOnly) return { status: "status_acknowledged" };
+    if (Array.isArray(parsed.statuses) && parsed.statuses.length > 0) {
+      await this.whatsappService
+        .processStatusUpdates(parsed.statuses, parsed.phoneNumberId, parsed.wabaId)
+        .catch(() => {});
+    }
+    if (parsed.statusOnly) {
+      return { status: "status_acknowledged", updated: parsed.statuses?.length || 0 };
+    }
     if (!parsed.customerPhone || !hasActionableInboundPayload(parsed)) {
       return { status: "no_message_content" };
     }

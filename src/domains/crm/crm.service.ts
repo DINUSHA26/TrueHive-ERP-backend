@@ -1,6 +1,7 @@
-import { Injectable, Logger } from "@nestjs/common";
+import { Injectable, Logger, BadRequestException, NotFoundException } from "@nestjs/common";
 import { PrismaService } from "@/infrastructure/database/prisma.service";
 import { RealtimeService } from "@/infrastructure/realtime/realtime.service";
+import { StorageService } from "@/infrastructure/storage/storage.service";
 import { TenantContext } from "@/common/context/tenant-context";
 import { HotQueryCache } from "@/common/cache/hot-query-cache";
 import { WhatsappService } from "../communication-ai/whatsapp/whatsapp.service";
@@ -14,6 +15,7 @@ export class CrmService {
     private readonly prisma: PrismaService,
     private readonly realtime: RealtimeService,
     private readonly whatsapp: WhatsappService,
+    private readonly storage: StorageService,
   ) {}
 
   private formatSriLankaTime(dateInput: Date | string): string {
@@ -30,7 +32,7 @@ export class CrmService {
   }
 
   /**
-   * Fast-path Chats Querying (L1 cached + capped & projected to slash payload size 5-8x)
+   * Fast-path Chats Querying (Loads ALL tenant chat threads up to 500 + recent messages & real delivery ticks)
    */
   async getChats() {
     const tenantId = TenantContext.getTenantId();
@@ -48,20 +50,22 @@ export class CrmService {
           messages: {
             select: {
               id: true,
+              waMessageId: true,
               direction: true,
               senderType: true,
               messageType: true,
               content: true,
               mediaUrl: true,
+              deliveryStatus: true,
               createdAt: true,
               aiToolCalls: true,
             },
             orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-            take: 60,
+            take: 30,
           },
         },
         orderBy: { lastMessageAt: "desc" },
-        take: 40,
+        take: 500,
       });
 
       return chatRooms.map((r) => ({
@@ -79,17 +83,65 @@ export class CrmService {
           .reverse()
           .map((m) => ({
             id: m.id,
+            ...(m.waMessageId ? { waMessageId: m.waMessageId } : {}),
             direction: m.direction,
             senderType: m.senderType,
             messageType: m.messageType,
             content: m.content,
             ...(m.mediaUrl ? { mediaUrl: m.mediaUrl } : {}),
+            status: (m.deliveryStatus || "SENT") as "SENT" | "DELIVERED" | "READ" | "FAILED",
             timestamp: this.formatSriLankaTime(m.createdAt),
             createdAtIso: new Date(m.createdAt).toISOString(),
             ...(m.aiToolCalls ? { toolCalls: m.aiToolCalls as string[] } : {}),
           })),
       }));
     });
+  }
+
+  /**
+   * Load full message history (up to 200 messages) for a specific chat thread
+   */
+  async getChatMessages(chatId: string) {
+    if (!chatId) throw new BadRequestException("chatId is required");
+    const room = await this.prisma.chatRoom.findUnique({
+      where: { id: chatId },
+      select: {
+        id: true,
+        messages: {
+          select: {
+            id: true,
+            waMessageId: true,
+            direction: true,
+            senderType: true,
+            messageType: true,
+            content: true,
+            mediaUrl: true,
+            deliveryStatus: true,
+            createdAt: true,
+            aiToolCalls: true,
+          },
+          orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+          take: 200,
+        },
+      },
+    });
+    if (!room) throw new NotFoundException("Chat room not found");
+    return room.messages
+      .slice()
+      .reverse()
+      .map((m) => ({
+        id: m.id,
+        ...(m.waMessageId ? { waMessageId: m.waMessageId } : {}),
+        direction: m.direction,
+        senderType: m.senderType,
+        messageType: m.messageType,
+        content: m.content,
+        ...(m.mediaUrl ? { mediaUrl: m.mediaUrl } : {}),
+        status: (m.deliveryStatus || "SENT") as "SENT" | "DELIVERED" | "READ" | "FAILED",
+        timestamp: this.formatSriLankaTime(m.createdAt),
+        createdAtIso: new Date(m.createdAt).toISOString(),
+        ...(m.aiToolCalls ? { toolCalls: m.aiToolCalls as string[] } : {}),
+      }));
   }
 
   /**
@@ -296,18 +348,77 @@ export class CrmService {
   }
 
   /**
-   * Send Manual Reply from CRM Agent
+   * Send Manual Reply (Text, Image, or Document) from CRM Staff Agent
    */
-  async sendReply(chatId: string, text: string) {
+  async sendReply(
+    chatId: string,
+    text: string,
+    attachment?: {
+      dataUrl: string;
+      name: string;
+      type?: "image" | "pdf" | "word" | "excel" | "other";
+      size?: string;
+    }
+  ) {
     const chatRoom = await this.prisma.chatRoom.findUnique({
       where: { id: chatId },
     });
 
     if (!chatRoom) {
-      throw new Error("Chat room not found");
+      throw new NotFoundException("Chat room not found");
     }
 
-    const sendRes = await this.whatsapp.sendMessage(chatRoom.whatsappPhone, text);
+    const cleanCaption = (text || "").trim();
+    let sendRes: { success: boolean; waMessageId: string };
+    let messageType: "TEXT" | "IMAGE" | "DOCUMENT" = "TEXT";
+    let savedContent = cleanCaption;
+    let savedMediaUrl: string | undefined;
+    let previewText = cleanCaption;
+
+    if (attachment?.dataUrl) {
+      const isImage =
+        attachment.type === "image" ||
+        attachment.dataUrl.startsWith("data:image/");
+      const fileName = attachment.name || (isImage ? "image.jpg" : "document");
+
+      const uploaded = await this.storage.uploadWhatsAppMedia(
+        attachment.dataUrl,
+        "whatsapp-outbound",
+        isImage,
+        fileName
+      );
+      savedMediaUrl = uploaded.url;
+
+      if (isImage) {
+        messageType = "IMAGE";
+        sendRes = await this.whatsapp.sendImageMessage(
+          chatRoom.whatsappPhone,
+          uploaded.url,
+          cleanCaption || undefined
+        );
+        savedContent = `📎 [IMAGE: ${fileName}]\n${uploaded.url}${
+          cleanCaption ? `\n${cleanCaption}` : ""
+        }`;
+        previewText = cleanCaption ? `📷 ${cleanCaption}` : `📷 ${fileName}`;
+      } else {
+        messageType = "DOCUMENT";
+        const typeTag = (attachment.type || "FILE").toUpperCase();
+        sendRes = await this.whatsapp.sendDocumentMessage(
+          chatRoom.whatsappPhone,
+          uploaded.url,
+          fileName,
+          cleanCaption || undefined
+        );
+        savedContent = `📎 [${typeTag}: ${fileName}]\n${uploaded.url}${
+          cleanCaption ? `\n${cleanCaption}` : ""
+        }`;
+        previewText = cleanCaption ? `📎 ${cleanCaption}` : `📎 ${fileName}`;
+      }
+    } else {
+      sendRes = await this.whatsapp.sendMessage(chatRoom.whatsappPhone, cleanCaption);
+    }
+
+    const deliveryStatus = sendRes.success ? "SENT" : "FAILED";
 
     const message = await this.prisma.chatMessage.create({
       data: {
@@ -315,15 +426,17 @@ export class CrmService {
         waMessageId: sendRes.waMessageId,
         direction: "OUTBOUND",
         senderType: "HUMAN_AGENT",
-        messageType: "TEXT",
-        content: text,
+        messageType,
+        content: savedContent,
+        mediaUrl: savedMediaUrl,
+        deliveryStatus,
       },
     });
 
     const updated = await this.prisma.chatRoom.update({
       where: { id: chatRoom.id },
       data: {
-        lastMessageText: text,
+        lastMessageText: previewText || savedContent,
         lastMessageAt: new Date(),
         unreadCount: 0,
       },
@@ -337,13 +450,141 @@ export class CrmService {
 
     await this.realtime.broadcastChat("message-sent", {
       chatRoomId: chatRoom.id,
+      messageId: message.id,
+      waMessageId: sendRes.waMessageId,
       phone: chatRoom.whatsappPhone,
       customerName: chatRoom.customerName,
-      message: text,
+      message: savedContent,
+      mediaUrl: savedMediaUrl,
+      messageType,
+      status: deliveryStatus,
       direction: "OUTBOUND",
     });
 
-    return { message, chat: updated };
+    return {
+      message: {
+        id: message.id,
+        waMessageId: message.waMessageId,
+        direction: message.direction,
+        senderType: message.senderType,
+        messageType: message.messageType,
+        content: message.content,
+        mediaUrl: message.mediaUrl,
+        status: deliveryStatus,
+        timestamp: this.formatSriLankaTime(message.createdAt),
+        createdAtIso: new Date(message.createdAt).toISOString(),
+      },
+      chat: updated,
+    };
+  }
+
+  /**
+   * Edit an AI_BOT or HUMAN_AGENT outbound message in CRM (preserves image/file header if editing caption)
+   */
+  async editMessage(messageId: string, newText: string) {
+    if (!messageId) throw new BadRequestException("messageId is required");
+    const cleanNewText = (newText || "").trim();
+    if (!cleanNewText) throw new BadRequestException("Updated message text cannot be empty");
+
+    const existing = await this.prisma.chatMessage.findUnique({
+      where: { id: messageId },
+      include: { chatRoom: { select: { id: true, tenantId: true } } },
+    });
+    if (!existing) throw new NotFoundException("Message not found");
+    if (existing.direction !== "OUTBOUND") {
+      throw new BadRequestException("Only AI and Staff outbound messages can be edited");
+    }
+
+    let nextContent = cleanNewText;
+    // Preserve media attachment header & URL if editing an image/file message's caption
+    if (existing.content.startsWith("📎 [") && existing.content.includes("]")) {
+      const lines = existing.content.split("\n");
+      if (lines.length >= 2 && /^(https?:\/\/|data:)/i.test(lines[1].trim())) {
+        nextContent = `${lines[0]}\n${lines[1]}\n${cleanNewText}`;
+      }
+    }
+
+    const updatedMsg = await this.prisma.chatMessage.update({
+      where: { id: messageId },
+      data: { content: nextContent },
+    });
+
+    // Update chatRoom.lastMessageText if this is the latest message in the thread
+    const latest = await this.prisma.chatMessage.findFirst({
+      where: { chatRoomId: existing.chatRoomId },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      select: { id: true },
+    });
+    if (latest?.id === messageId) {
+      await this.prisma.chatRoom.update({
+        where: { id: existing.chatRoomId },
+        data: { lastMessageText: cleanNewText },
+      });
+    }
+
+    await this.realtime.broadcastChat("message-updated", {
+      chatRoomId: existing.chatRoomId,
+      messageId,
+      content: nextContent,
+    });
+
+    return {
+      success: true,
+      message: {
+        id: updatedMsg.id,
+        content: updatedMsg.content,
+      },
+    };
+  }
+
+  /**
+   * Delete an AI_BOT or HUMAN_AGENT outbound message from CRM history
+   */
+  async deleteMessage(messageId: string) {
+    if (!messageId) throw new BadRequestException("messageId is required");
+
+    const existing = await this.prisma.chatMessage.findUnique({
+      where: { id: messageId },
+      include: { chatRoom: { select: { id: true, tenantId: true } } },
+    });
+    if (!existing) throw new NotFoundException("Message not found");
+    if (existing.direction !== "OUTBOUND") {
+      throw new BadRequestException("Only AI and Staff outbound messages can be deleted");
+    }
+
+    await this.prisma.chatMessage.delete({
+      where: { id: messageId },
+    });
+
+    // Recalculate chatRoom.lastMessageText & lastMessageAt from the newest remaining message
+    const newestRemaining = await this.prisma.chatMessage.findFirst({
+      where: { chatRoomId: existing.chatRoomId },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+    });
+
+    const cleanPreview = (raw?: string | null): string => {
+      if (!raw) return "No messages yet";
+      const lines = raw.split("\n");
+      if (lines[0]?.startsWith("📎 [") && lines.length >= 3 && /^(https?:\/\/|data:)/i.test(lines[1] || "")) {
+        return lines.slice(2).join(" ").trim() || lines[0];
+      }
+      return raw.slice(0, 140);
+    };
+
+    await this.prisma.chatRoom.update({
+      where: { id: existing.chatRoomId },
+      data: {
+        lastMessageText: cleanPreview(newestRemaining?.content),
+        ...(newestRemaining?.createdAt ? { lastMessageAt: newestRemaining.createdAt } : {}),
+      },
+    });
+
+    await this.realtime.broadcastChat("message-deleted", {
+      chatRoomId: existing.chatRoomId,
+      messageId,
+    });
+
+    return { success: true, deletedId: messageId, chatRoomId: existing.chatRoomId };
   }
 
   /**

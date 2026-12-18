@@ -9,8 +9,12 @@ export class CrmController {
   constructor(private readonly crmService: CrmService) {}
 
   @Get()
-  @ApiOperation({ summary: "Get CRM views (chats, leads, customers, deals)" })
-  async getView(@Query("view") view?: string) {
+  @ApiOperation({ summary: "Get CRM views (chats, messages, leads, customers, deals)" })
+  async getView(@Query("view") view?: string, @Query("chatId") chatId?: string) {
+    if (view === "messages" && chatId) {
+      const messages = await this.crmService.getChatMessages(chatId);
+      return { success: true, chatId, messages };
+    }
     if (view === "chats") {
       const chats = await this.crmService.getChats();
       return { success: true, chats, totalUnread: chats.reduce((acc, c) => acc + (c.unreadCount || 0), 0) };
@@ -61,8 +65,16 @@ export class CrmController {
 
     if (action === "SEND_REPLY" || action === "SEND_HUMAN_REPLY") {
       const text = body.message || body.text || "";
-      const res = await this.crmService.sendReply(body.chatId, text);
+      const res = await this.crmService.sendReply(body.chatId, text, body.attachment);
       return { success: true, ...res };
+    }
+
+    if (action === "EDIT_MESSAGE") {
+      return this.crmService.editMessage(body.messageId, body.text || body.content || "");
+    }
+
+    if (action === "DELETE_MESSAGE") {
+      return this.crmService.deleteMessage(body.messageId);
     }
 
     if (action === "MARK_AS_READ" || action === "SEEN_CHAT") {

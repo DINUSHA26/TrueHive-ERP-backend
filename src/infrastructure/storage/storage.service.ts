@@ -56,6 +56,58 @@ export class StorageService {
   }
 
   /**
+   * Upload WhatsApp outbound image (as WhatsApp-safe JPEG) or document (PDF/Word/Excel as raw file)
+   * Note: Meta WhatsApp Cloud API rejects WebP for type="image" — JPEG/PNG is strictly required!
+   */
+  async uploadWhatsAppMedia(
+    dataUrlOrBase64: string,
+    folder = "whatsapp-outbound",
+    isImage = true,
+    originalFilename?: string
+  ): Promise<{ url: string; publicId: string; format?: string; bytes?: number }> {
+    try {
+      const payload = dataUrlOrBase64.startsWith("data:")
+        ? dataUrlOrBase64
+        : isImage
+        ? `data:image/jpeg;base64,${dataUrlOrBase64}`
+        : `data:application/octet-stream;base64,${dataUrlOrBase64}`;
+
+      if (isImage) {
+        const result = await cloudinary.uploader.upload(payload, {
+          folder: `truehive-crm/${folder}`,
+          resource_type: "image",
+          format: "jpg",
+          transformation: [{ width: 1600, crop: "limit", quality: "auto:good" }],
+        });
+        return {
+          url: result.secure_url || result.url,
+          publicId: result.public_id,
+          format: result.format || "jpg",
+          bytes: result.bytes,
+        };
+      }
+
+      const safeBase = (originalFilename || `document-${Date.now()}`)
+        .replace(/[^a-zA-Z0-9._-]/g, "_")
+        .slice(0, 80);
+      const result = await cloudinary.uploader.upload(payload, {
+        folder: `truehive-crm/${folder}`,
+        resource_type: "raw",
+        public_id: `${Date.now()}_${safeBase}`,
+      });
+      return {
+        url: result.secure_url || result.url,
+        publicId: result.public_id,
+        format: result.format,
+        bytes: result.bytes,
+      };
+    } catch (err: any) {
+      this.logger.error(`WhatsApp media upload failed: ${err.message}`, err.stack);
+      throw err;
+    }
+  }
+
+  /**
    * Upload WhatsApp voice note (OGG/Opus/M4A/MP3) to Cloudinary as universal MP3
    * so all browsers (Chrome, Safari, iOS, Edge) can play it cleanly in the Admin Chat Panel
    * without bloating PostgreSQL with base64 blobs.

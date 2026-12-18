@@ -288,16 +288,17 @@ model ChatRoom {
 }
 
 model ChatMessage {
-  id          String   @id @default(cuid())
-  chatRoomId  String
-  waMessageId String?  @unique
-  direction   String   // INBOUND, OUTBOUND
-  senderType  String   // CUSTOMER, AI_BOT, HUMAN_AGENT, SYSTEM
-  messageType String   @default("TEXT") // TEXT, AUDIO, IMAGE, DOCUMENT, TEMPLATE
-  content     String
-  mediaUrl    String?  // Cloudinary URL for voice notes, images, payment slips
-  aiToolCalls Json?    // Trace of tools executed by Gemini Agentic Loop
-  createdAt   DateTime @default(now())
+  id             String   @id @default(cuid())
+  chatRoomId     String
+  waMessageId    String?  @unique
+  direction      String   // INBOUND, OUTBOUND
+  senderType     String   // CUSTOMER, AI_BOT, HUMAN_AGENT, SYSTEM
+  messageType    String   @default("TEXT") // TEXT, AUDIO, IMAGE, DOCUMENT, TEMPLATE
+  content        String
+  mediaUrl       String?  // Cloudinary URL for voice notes, images, payment slips
+  aiToolCalls    Json?    // Trace of tools executed by Gemini Agentic Loop
+  deliveryStatus String   @default("SENT") // SENT, DELIVERED, READ, FAILED
+  createdAt      DateTime @default(now())
 
   chatRoom    ChatRoom @relation(fields: [chatRoomId], references: [id], onDelete: Cascade)
 
