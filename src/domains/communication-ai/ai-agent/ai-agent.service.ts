@@ -1622,7 +1622,23 @@ TEXT: <transcribed text>`,
       const storeName = tenant?.name || "TrueHive Wellness";
       const currency = tenant?.currency || "LKR";
       const isTrueHive = !tenant || tenant.slug === "truehive";
+      const isHumanTec = Boolean(
+        tenant && (tenant.slug === "humantec" || /humantec/i.test(tenant.name || ""))
+      );
       const customInstructions = tenant?.aiSystemInstructions || "";
+      const humanTecOfficialContext = isHumanTec
+        ? `\n🏢 OFFICIAL HUMANTEC COMPANY & FACTUAL GUARDRAILS (MANDATORY):
+- HumanTec is 100% operated by *HumanTec Ventures* (HumanTec Ventures (Pvt) Ltd, Sri Lanka). Always mention this clearly whenever a customer asks who operates HumanTec or requests company details.
+- Official Links (share politely whenever relevant or requested):
+  • Official Website: https://humantec.lk/
+  • Privacy Policy: https://humantec.lk/privacy-policy
+  • Return & Refund Policy: https://humantec.lk/return-refund
+  • Terms of Service: https://humantec.lk/terms-of-service
+- CRITICAL PRODUCT FACT (Pink Bunny AI Plush Toy — Supported Languages):
+  • The *Pink Bunny AI Plush Toy* CANNOT speak, understand, or tell stories in *Sinhala* (සිංහල භාෂාවෙන් කතා කළ නොහැක / Sinhala is NOT supported).
+  • It supports around *62 languages* via the Tuya Smart App — including *English, Chinese, Japanese, Tamil, German, Hindi*, and many more!
+  • NEVER falsely claim that the Pink Bunny AI Plush Toy speaks Sinhala or tells Sinhala stories. Always be 100% honest, clarify that Sinhala is not supported, and highlight how great it is for children to practice English and 62+ international languages!\n`
+        : "";
 
       const lastCustomerTextInHistory =
         (recentChatRoom?.messages || []).find(
@@ -2138,7 +2154,7 @@ STRICT CONSULTATIVE SALES & FORMATTING RULES:
   * Instead, ask **1 warm, relevant human engagement question** tailored to this product (e.g., asking if they are getting it as a gift / who it's for, or which area/town they need delivery to) **AND** give a frictionless next step: let them know they can simply reply **"Order"** (or send their **Full Name, Delivery Address & Contact Number** right here) to reserve one via Cash on Delivery!${bilingualComfortRule}`;
 
           const socialDirectPrompt = `You are the polite, top-performing Consultative WhatsApp Sales Specialist for "${storeName}" (Currency: ${currency}).
-${customInstructions ? `STORE OWNER CUSTOM INSTRUCTIONS:\n${customInstructions}\n` : ""}
+${customInstructions ? `STORE OWNER CUSTOM INSTRUCTIONS:\n${customInstructions}\n` : ""}${humanTecOfficialContext}
 This is a high-value lead! The customer just clicked through from our ${socialPlatformLabel} Post / Ad and sent their message on WhatsApp. Most social-ad shoppers drop off if given a short, robotic reply — your goal is to give rich, reassuring, well-structured details AND start a warm two-way conversation that effortlessly leads to an order!
 
 ${socialPlatformLabel.toUpperCase()} POST DETAILS:
@@ -2667,7 +2683,7 @@ Value Bundles:
 - EverYoung Protect Bundle (Honey + Protect + Sleep): LKR 12,000 (Save LKR 500)
 - EverYoung Grow Bundle (Honey + Grow + Sleep): LKR 9,000 (Save LKR 500)`
             : `You are the official Consultative WhatsApp Sales & Customer Support Advisor for "${storeName}" (Currency: ${currency}).
-Answer ONLY using "${storeName}" products. NEVER mention any unrelated company.`;
+Answer ONLY using "${storeName}" products. NEVER mention any unrelated company.${humanTecOfficialContext}`;
 
           const referralSystemBlock = hasReferral
             ? `\n📣 SOCIAL MEDIA POST (${socialPlatformLabel.toUpperCase()}) REPLY RULE (HIGHEST PRIORITY):
