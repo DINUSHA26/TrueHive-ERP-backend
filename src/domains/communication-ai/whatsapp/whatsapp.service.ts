@@ -1405,6 +1405,8 @@ export class WhatsappService {
       let chatRoom = await this.prisma.chatRoom.findFirst({
         where: { whatsappPhone: customerPhone },
       });
+      const isNewChat = !chatRoom;
+      const incomingNow = new Date();
       if (!chatRoom) {
         chatRoom = await this.prisma.chatRoom.create({
           data: {
@@ -1416,6 +1418,7 @@ export class WhatsappService {
             handoverStatus: "AI_ACTIVE",
             unreadCount: 1,
             lastMessageText: combinedText,
+            lastMessageAt: incomingNow,
           },
         });
       } else {
@@ -1425,10 +1428,34 @@ export class WhatsappService {
             customerName,
             unreadCount: { increment: 1 },
             lastMessageText: combinedText,
-            lastMessageAt: new Date(),
+            lastMessageAt: incomingNow,
           },
         });
       }
+
+      // Immediately notify CRM clients of the new/updated customer chat BEFORE media/AI latency
+      // so brand-new customers appear at the top of the chat list in real time without page refresh!
+      this.realtime
+        .broadcastChat(
+          "message-received",
+          {
+            chatRoomId: chatRoom.id,
+            phone: customerPhone,
+            customerName,
+            message: combinedText,
+            waMessageId,
+            messageType,
+            direction: "INBOUND",
+            isAiActive: chatRoom.isAiActive,
+            handoverStatus: chatRoom.handoverStatus,
+            unreadCount: chatRoom.unreadCount,
+            createdAtIso: incomingNow.toISOString(),
+            isNewChat,
+            isPreview: true,
+          },
+          resolvedTenantId
+        )
+        .catch(() => {});
 
       // 4. Download media (Audio, Image, or Document) BEFORE checking tenantPaused/handover
       // so staff in Human Handover mode can ALSO view customer images, slips, and voice notes!
@@ -1526,7 +1553,7 @@ export class WhatsappService {
               : `${attachTag}\n${captionLine}`;
         }
 
-        await this.prisma.chatMessage.create({
+        const savedPausedMsg = await this.prisma.chatMessage.create({
           data: {
             chatRoomId: chatRoom.id,
             waMessageId,
@@ -1543,12 +1570,19 @@ export class WhatsappService {
             "message-received",
             {
               chatRoomId: chatRoom.id,
+              messageId: savedPausedMsg.id,
+              waMessageId,
               phone: customerPhone,
               customerName,
               message: combinedText,
               mediaUrl: pausedMediaUrl,
+              messageType,
               direction: "INBOUND",
               isAiActive: chatRoom.isAiActive,
+              handoverStatus: chatRoom.handoverStatus,
+              unreadCount: chatRoom.unreadCount,
+              createdAtIso: savedPausedMsg.createdAt.toISOString(),
+              isNewChat,
               aiBlockedReason: !chatRoom.isAiActive
                 ? "HUMAN_HANDOVER"
                 : "AI_DISABLED_BY_TENANT",
@@ -1661,7 +1695,7 @@ export class WhatsappService {
         combinedText = referralBanner ? `${referralBanner}\n${mediaBlock}` : mediaBlock;
       }
 
-      await this.prisma.chatMessage.create({
+      const savedInboundMsg = await this.prisma.chatMessage.create({
         data: {
           chatRoomId: chatRoom.id,
           waMessageId,
@@ -1681,12 +1715,19 @@ export class WhatsappService {
           "message-received",
           {
             chatRoomId: chatRoom.id,
+            messageId: savedInboundMsg.id,
+            waMessageId,
             phone: customerPhone,
             customerName,
             message: combinedText,
             mediaUrl: inboundMediaUrl,
+            messageType: savedInboundMsg.messageType,
             direction: "INBOUND",
             isAiActive: chatRoom.isAiActive,
+            handoverStatus: chatRoom.handoverStatus,
+            unreadCount: chatRoom.unreadCount,
+            createdAtIso: savedInboundMsg.createdAt.toISOString(),
+            isNewChat,
           },
           resolvedTenantId
         )
@@ -1801,15 +1842,22 @@ export class WhatsappService {
               resolvedTenantId
             )
             .catch(() => {});
-          for (const b of sentBubbles) {
+          for (let idx = 0; idx < sentBubbles.length; idx++) {
+            const b = sentBubbles[idx];
             await this.realtime
               .broadcastChat(
                 "message-sent",
                 {
                   chatRoomId: chatRoom.id,
+                  waMessageId: b.waMessageId,
                   phone: customerPhone,
                   customerName,
                   message: b.crmContent,
+                  mediaUrl: b.mediaUrl,
+                  messageType: b.msgType,
+                  senderType: "AI_BOT",
+                  status: b.success ? "SENT" : "FAILED",
+                  createdAtIso: new Date(baseOutboundMs + idx * 50).toISOString(),
                   direction: "OUTBOUND",
                   tools: aiResult.executedTools,
                 },
