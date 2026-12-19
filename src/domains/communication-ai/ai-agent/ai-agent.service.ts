@@ -63,6 +63,9 @@ export type DetectedLanguage = "ENGLISH" | "SINHALA" | "SINGLISH" | "TAMIL" | "T
 interface VisionMediaClassification {
   imageCategory: "BANK_SLIP" | "PRODUCT_IMAGE" | "OTHER";
   isPaymentReceiptOrBankSlip: boolean;
+  isExactStoreProductMatch: boolean;
+  matchConfidence: "HIGH" | "MEDIUM" | "LOW" | "NONE";
+  detectedItemType: string;
   matchedProductSku: string | null;
   matchedProductName: string | null;
   visualSummary: string;
@@ -1132,7 +1135,7 @@ export class AiAgentService {
     });
 
     parts.push({
-      text: `You are analyzing an image/document sent by a customer on WhatsApp to "${params.storeName}".
+      text: `You are strictly and objectively analyzing an image/document sent by a customer on WhatsApp to "${params.storeName}".
 
 ACTIVE STORE PRODUCT CATALOG:
 ${JSON.stringify(catalogSummary, null, 2)}
@@ -1140,18 +1143,33 @@ ${JSON.stringify(catalogSummary, null, 2)}
 RECENT CHAT CONTEXT:
 ${params.recentHistorySnippet || "No prior messages."}
 
-INSTRUCTIONS:
-1. Determine what the [CUSTOMER UPLOADED MEDIA TO ANALYZE] actually shows:
+INSTRUCTIONS (FOLLOW IN EXACT ORDER):
+1. FIRST, inspect ONLY [CUSTOMER UPLOADED MEDIA TO ANALYZE] objectively — ignore the store catalog for a moment and identify what is PHYSICALLY shown in the customer's image (e.g. "patterned rib shorts / clothing", "trousers", "shoes", "bank transfer receipt", "plush bunny toy", "smartwatch", "selfie", "meme", "food", etc.).
+   - Put a clear, accurate short label in "detectedItemType" (e.g. "patterned rib shorts (clothing)").
+   - Put an accurate, objective description of what is actually visible (including any visible text/numbers/labels on the image) in "visualSummary".
+2. SECOND, classify the image:
    - "BANK_SLIP": If it is a bank transfer slip, cash deposit slip, ATM receipt, online/mobile banking transfer confirmation screenshot (e.g. BOC, Commercial Bank, Sampath, HNB, People's Bank, NTB, FriMi, Seylan, Dialog Genie, iPay, CEFT, SLIPS, payment successful screen, transaction receipt, or payment PDF).
-   - "PRODUCT_IMAGE": If it shows a product, gadget, robot, plant pot device, bottle, box, packaging, catalog item, website product screenshot, or Facebook/Instagram/TikTok post/ad featuring a product.
-   - "OTHER": Only if it is neither a payment receipt/slip nor a product/post inquiry.
-2. If it is "PRODUCT_IMAGE", carefully compare BOTH the visual appearance (against the store reference images and descriptions) AND any visible text/labels in the customer's image against ACTIVE STORE PRODUCT CATALOG, and return the exact matching "matchedProductSku" and "matchedProductName" if it matches any store product (or null if it does not match any store product).
-3. Summarize what is visible in "visualSummary".
+   - "PRODUCT_IMAGE": ONLY if the customer's image visually and unmistakably shows ONE OF THE EXACT PRODUCTS in ACTIVE STORE PRODUCT CATALOG (or a screenshot/post/ad of one of our exact store products).
+   - "OTHER": If it is NOT a bank slip AND does NOT visually match any product in ACTIVE STORE PRODUCT CATALOG (for example: clothing/shorts/trousers/shoes/cosmetics/food/vehicles/random items from another store/personal photos/memes/unrelated screenshots).
+3. STRICT ANTI-HALLUCINATION RULE (CRITICAL):
+   - NEVER force-match, guess, or stretch a match to a store product!
+   - Compare the ACTUAL physical item category, shape, appearance, and visible text in the customer's image against the store reference images and catalog.
+   - If the customer's image shows an unrelated item or a different product category (e.g. shorts/trousers/clothing when the store sells electronics/AI toys/wellness items), you MUST return:
+     "imageCategory": "OTHER",
+     "isExactStoreProductMatch": false,
+     "matchConfidence": "NONE",
+     "matchedProductSku": null,
+     "matchedProductName": null
+   - NEVER match based on a coincidental word (e.g. clothing/"wear" does NOT match "WearFIT"; a random pink object does NOT match "Pink Bunny").
+   - Only set "isExactStoreProductMatch": true and "matchConfidence": "HIGH" or "MEDIUM" when you are genuinely certain the customer's photo shows that exact store product.
 
 Respond ONLY with valid JSON in this exact schema:
 {
   "imageCategory": "BANK_SLIP" | "PRODUCT_IMAGE" | "OTHER",
   "isPaymentReceiptOrBankSlip": boolean,
+  "isExactStoreProductMatch": boolean,
+  "matchConfidence": "HIGH" | "MEDIUM" | "LOW" | "NONE",
+  "detectedItemType": string,
   "matchedProductSku": string | null,
   "matchedProductName": string | null,
   "visualSummary": string,
@@ -1202,16 +1220,37 @@ Respond ONLY with valid JSON in this exact schema:
       const categoryRaw = String(parsed.imageCategory || "OTHER").toUpperCase();
       const isSlip =
         Boolean(parsed.isPaymentReceiptOrBankSlip) || categoryRaw === "BANK_SLIP";
+      const confidenceRaw = String(parsed.matchConfidence || "NONE").toUpperCase();
+      const matchConfidence: "HIGH" | "MEDIUM" | "LOW" | "NONE" =
+        confidenceRaw === "HIGH" ||
+        confidenceRaw === "MEDIUM" ||
+        confidenceRaw === "LOW"
+          ? confidenceRaw
+          : "NONE";
+      const hasConfidentProductMatch =
+        !isSlip &&
+        Boolean(parsed.isExactStoreProductMatch) &&
+        (matchConfidence === "HIGH" || matchConfidence === "MEDIUM") &&
+        Boolean(parsed.matchedProductSku || parsed.matchedProductName);
 
       return {
         imageCategory: isSlip
           ? "BANK_SLIP"
-          : categoryRaw === "PRODUCT_IMAGE"
+          : hasConfidentProductMatch && categoryRaw === "PRODUCT_IMAGE"
           ? "PRODUCT_IMAGE"
           : "OTHER",
         isPaymentReceiptOrBankSlip: isSlip,
-        matchedProductSku: parsed.matchedProductSku ? String(parsed.matchedProductSku) : null,
-        matchedProductName: parsed.matchedProductName ? String(parsed.matchedProductName) : null,
+        isExactStoreProductMatch: hasConfidentProductMatch,
+        matchConfidence: hasConfidentProductMatch ? matchConfidence : "NONE",
+        detectedItemType: parsed.detectedItemType ? String(parsed.detectedItemType).trim() : "",
+        matchedProductSku:
+          hasConfidentProductMatch && parsed.matchedProductSku
+            ? String(parsed.matchedProductSku)
+            : null,
+        matchedProductName:
+          hasConfidentProductMatch && parsed.matchedProductName
+            ? String(parsed.matchedProductName)
+            : null,
         visualSummary: parsed.visualSummary ? String(parsed.visualSummary) : "",
         detectedImageLanguage: parsed.detectedImageLanguage || null,
       };
@@ -1795,28 +1834,31 @@ TEXT: <transcribed text>`,
         }
 
         let matchedVisionProduct: CatalogProductRecord | null = null;
-        if (visionResult?.matchedProductSku) {
+        const visionConfirmedMatch =
+          Boolean(visionResult) &&
+          visionResult!.imageCategory === "PRODUCT_IMAGE" &&
+          visionResult!.isExactStoreProductMatch &&
+          (visionResult!.matchConfidence === "HIGH" ||
+            visionResult!.matchConfidence === "MEDIUM");
+
+        if (visionConfirmedMatch && visionResult?.matchedProductSku) {
           matchedVisionProduct =
             allActiveProducts.find(
               (p) => p.sku.toLowerCase() === visionResult.matchedProductSku!.toLowerCase()
             ) || null;
         }
-        if (!matchedVisionProduct && visionResult?.matchedProductName) {
+        if (visionConfirmedMatch && !matchedVisionProduct && visionResult?.matchedProductName) {
           matchedVisionProduct =
             allActiveProducts.find(
               (p) => p.name.toLowerCase() === visionResult.matchedProductName!.toLowerCase()
             ) ||
             this.matchTenantProductByQuery(visionResult.matchedProductName, allActiveProducts);
         }
-        if (!matchedVisionProduct) {
-          const combinedLookup = [
-            effectiveIncomingMessage,
-            visionResult?.visualSummary || "",
-          ]
-            .filter(Boolean)
-            .join(" ");
+        // Only fall back to caption text matching when Vision could not run at all.
+        // NEVER fuzzy-match visualSummary of an unrelated image (e.g. shorts/clothing) against store products!
+        if (!visionResult && !matchedVisionProduct && effectiveIncomingMessage) {
           matchedVisionProduct = this.matchTenantProductByQuery(
-            combinedLookup,
+            effectiveIncomingMessage,
             allActiveProducts
           );
         }
@@ -1940,7 +1982,7 @@ STRICT CONSULTATIVE SALES & FORMATTING RULES:
           });
         }
 
-        // Unmatched product image -> politely respond and share available catalog options
+        // Unmatched / unrelated image -> respond intelligently based on what is ACTUALLY in the image!
         const useSinhala = currentLang === "SINHALA" || currentLang === "SINGLISH";
         const useTamil = currentLang === "TAMIL" || currentLang === "TAMLISH";
         const topCatalog = allActiveProducts
@@ -1951,26 +1993,116 @@ STRICT CONSULTATIVE SALES & FORMATTING RULES:
           )
           .join("\n");
 
+        const apiKeyForUnmatched = process.env.GEMINI_API_KEY;
+        const observedItemDesc = [
+          visionResult?.detectedItemType || "",
+          visionResult?.visualSummary || "",
+        ]
+          .filter(Boolean)
+          .join(" — ");
+
+        if (
+          apiKeyForUnmatched &&
+          apiKeyForUnmatched !== "your_gemini_api_key" &&
+          observedItemDesc
+        ) {
+          const langInstruction = useSinhala
+            ? "Reply 100% in polite, respectful, natural SINHALA script (සිංහල අකුරෙන්)."
+            : useTamil
+            ? "Reply 100% in polite, respectful, natural TAMIL script (தமிழில்)."
+            : "Reply in polite, warm, clear ENGLISH.";
+
+          const cleanCustomerName = this.formatGreetingCustomerName(params.customerName);
+          const unrelatedImagePrompt = `You are the polite, helpful Customer Support Advisor for "${storeName}" (Currency: ${currency}).
+${customInstructions ? `STORE OWNER CUSTOM INSTRUCTIONS:\n${customInstructions}\n` : ""}
+A customer${cleanCustomerName ? ` (${cleanCustomerName})` : ""} sent an image/media on WhatsApp that does NOT match any product in our store catalog.
+
+WHAT IS ACTUALLY SHOWN IN THE CUSTOMER'S IMAGE:
+- Detected Item/Subject: ${visionResult?.detectedItemType || "Unrelated item/image"}
+- Visual Description: ${visionResult?.visualSummary || observedItemDesc}
+${effectiveIncomingMessage ? `- Customer's Caption/Message: "${effectiveIncomingMessage}"` : "- Customer sent the image without a text caption."}
+
+OUR STORE'S ACTUAL AVAILABLE PRODUCTS (${storeName}):
+${topCatalog || "No active products listed."}
+
+INSTRUCTIONS:
+1. ${langInstruction}
+2. Clearly, politely, and naturally acknowledge WHAT is actually shown in the customer's image (for example, if it shows shorts/trousers/clothing, politely mention that the photo appears to show shorts/clothing — NEVER pretend it is one of our store products!).
+3. Politely clarify that *${storeName}* does not sell that item (and gently note they may have sent the photo by mistake, or if they were checking availability, kindly let them know we don't carry it).
+4. If the customer included a question/caption, address it naturally and honestly.
+5. Briefly and warmly mention what *${storeName}* actually offers (you may concisely highlight 3–5 of our main products or categories with \`---BUBBLE---\` only if helpful — keep it short, polite, and not spammy) and invite them to let us know if we can help with any of our products!
+6. STRICTLY FORBIDDEN EMOJIS: NEVER use laughing, grinning, winking, sweating, or smiley face emojis (😅, 😂, 🤣, 😆, 😄, 😀, 😊, 😉, etc.). Use WhatsApp single-asterisk \`*bold*\` formatting and clean icons like 🙏, ✨.`;
+
+          try {
+            const { primaryModel, fallbackModels } = this.getSalesGenerationModels();
+            const genUnrelated = async (model: string, timeoutMs: number) => {
+              const r = await fetch(
+                `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKeyForUnmatched}`,
+                {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    contents: [{ role: "user", parts: [{ text: unrelatedImagePrompt }] }],
+                    generationConfig: { temperature: 0.3, maxOutputTokens: 1000 },
+                  }),
+                  signal: AbortSignal.timeout(timeoutMs),
+                }
+              );
+              if (!r.ok) throw new Error(`HTTP ${r.status}`);
+              const d: any = await r.json();
+              const txt = (d?.candidates?.[0]?.content?.parts || [])
+                .filter((p: any) => typeof p.text === "string" && !p.thought)
+                .map((p: any) => p.text)
+                .join("\n")
+                .trim();
+              if (!txt) throw new Error("Empty unrelated image reply");
+              return txt;
+            };
+
+            let smartUnrelatedReply = "";
+            try {
+              smartUnrelatedReply = await genUnrelated(primaryModel, 9000);
+            } catch {
+              smartUnrelatedReply = await Promise.any(
+                fallbackModels.map((m) => genUnrelated(m, 11000))
+              );
+            }
+
+            if (smartUnrelatedReply) {
+              return finalizeResult({
+                replyText: smartUnrelatedReply,
+                executedTools: ["vision_unrelated_image_smart_reply"],
+                handoverTriggered: false,
+                mediaClassification: "OTHER",
+              });
+            }
+          } catch (e: any) {
+            this.logger.warn(`Unrelated image smart reply fallback triggered: ${e.message}`);
+          }
+        }
+
+        const detectedLabel = visionResult?.detectedItemType
+          ? ` (${visionResult.detectedItemType})`
+          : "";
         const unmatchedReply = useSinhala
-          ? `ඔබ එවූ ඡායාරූපය පරීක්ෂා කළෙමු. ස්තූතියි! 🙏\nදැනට එම ඡායාරූපයේ දැක්වෙන නිෂ්පාදනය *${storeName}* නිල නිෂ්පාදන ලැයිස්තුවෙන් නිශ්චිතව හඳුනාගත නොහැකි විය.${
+          ? `ඔබ එවූ ඡායාරූපය පරීක්ෂා කළෙමු. ස්තූතියි! 🙏\nඑම ඡායාරූපයේ දැක්වෙන අයිතමය${detectedLabel} දැනට *${storeName}* අප ආයතනයේ අලෙවි කරන නිෂ්පාදන අතර නොමැත. එය අත්වැරදීමකින් එවූවක් විය හැකිය.${
               topCatalog
-                ? `\n---BUBBLE---\nදැනට අප සතුව ඇති ප්‍රධාන නිෂ්පාදන පහතින් දැක්වේ:\n\n${topCatalog}\n\nමෙයින් ඔබට විස්තර අවශ්‍ය නිෂ්පාදනය කරුණාකර සඳහන් කරන්න.`
-                : " කරුණාකර ඔබ සොයන නිෂ්පාදනයේ නම සඳහන් කරන්න, නැතහොත් අපගේ කාර්ය මණ්ඩලය ඉක්මනින් ඔබට සහාය වනු ඇත."
+                ? `\n---BUBBLE---\nදැනට *${storeName}* සතුව ඇති ප්‍රධාන නිෂ්පාදන පහතින් දැක්වේ:\n\n${topCatalog}\n\nමෙයින් ඔබට විස්තර දැනගැනීමට හෝ ඇණවුම් කිරීමට අවශ්‍ය නිෂ්පාදනයක් ඇත්නම් කරුණාකර සඳහන් කරන්න. 🙏`
+                : " අපගේ නිෂ්පාදන පිළිබඳව ඕනෑම විමසීමක් ඇත්නම් කරුණාකර සඳහන් කරන්න. 🙏"
             }`
           : useTamil
-          ? `நீங்கள் அனுப்பிய புகைப்படத்திற்கு நன்றி! 🙏\nஅந்தப் புகைப்படத்தில் உள்ள தயாரிப்பை *${storeName}* பட்டியலில் துல்லியமாக அடையாளம் காண முடியவில்லை. தயவுசெய்து நீங்கள் தேடும் தயாரிப்பின் பெயரைக் குறிப்பிடுங்கள்.`
-          : `Thank you for sharing the image with *${storeName}*. 🙏\nWe could not match the exact item in your image to an active product in our current catalog.${
+          ? `நீங்கள் அனுப்பிய புகைப்படத்திற்கு நன்றி! 🙏\nஅந்தப் புகைப்படத்தில் உள்ள பொருள்${detectedLabel} தற்போது *${storeName}* இல் விற்பனை செய்யப்படும் தயாரிப்புகளில் இல்லை. எங்கள் தயாரிப்புகள் குறித்து ஏதேனும் தகவல் தேவைப்பட்டால் தயவுசெய்து தெரிவிக்கவும். 🙏`
+          : `Thank you for sharing the photo with *${storeName}*. 🙏\nIt looks like the item in your photo${detectedLabel} is not one of the products we currently sell at *${storeName}* (you may have sent it by mistake).${
               topCatalog
-                ? `\n---BUBBLE---\nHere are our currently available products:\n\n${topCatalog}\n\nCould you kindly let us know which product you would like details about?`
-                : " Could you kindly share the product name so we can assist you right away?"
+                ? `\n---BUBBLE---\nHere are the products we currently offer:\n\n${topCatalog}\n\nPlease let us know if you would like details or wish to order any of our items! 🙏`
+                : " Please let us know if we can help you with any of our products! 🙏"
             }`;
 
         return finalizeResult({
           replyText: unmatchedReply,
           executedTools: ["vision_product_unmatched_polite_catalog"],
           handoverTriggered: false,
-          mediaClassification:
-            visionResult?.imageCategory === "PRODUCT_IMAGE" ? "PRODUCT_IMAGE" : "OTHER",
+          mediaClassification: "OTHER",
         });
       }
 
@@ -2718,28 +2850,58 @@ Answer ONLY using "${storeName}" products. NEVER mention any unrelated company.$
             .slice(-10);
 
           const isOngoingConversation = rawHistory.length > 0;
-          const alreadyAskedForOrderDetails = rawHistory.some(
-            (m) =>
-              m.direction === "OUTBOUND" &&
-              /(full name|delivery address|සම්පූර්ණ නම|බෙදාහැරීමේ ලිපිනය|cash on delivery|islandwide|place your order|ඇණවුම් කිරීමට)/i.test(
-                m.content || ""
-              )
-          );
+          const outboundHistory = rawHistory.filter((m) => m.direction === "OUTBOUND");
+          const inboundHistory = rawHistory.filter((m) => m.direction === "INBOUND");
+          const orderNudgeRegex =
+            /(full name|delivery address|සම්පූර්ණ නම|බෙදාහැරීමේ ලිපිනය|place your order|reserve one|වෙන් කරගැනීමට|ඇණවුම් කර|ඇණවුම් කිරීමට|නම, ලිපිනය)/i;
+
+          let outboundSinceLastOrderNudge = outboundHistory.length;
+          for (let i = outboundHistory.length - 1; i >= 0; i--) {
+            if (orderNudgeRegex.test(outboundHistory[i].content || "")) {
+              outboundSinceLastOrderNudge = outboundHistory.length - 1 - i;
+              break;
+            }
+          }
+
+          const askedForOrderJustNow =
+            outboundHistory.length > 0 && outboundSinceLastOrderNudge === 0;
           const customerExplicitlyAsksToOrder = this.isOrderOrDeliveryProcessInquiry(
             strippedMessageText || effectiveIncomingMessage
           );
+          const customerAskedAboutProduct = Boolean(
+            this.matchTenantProductByQuery(
+              strippedMessageText || effectiveIncomingMessage,
+              allActiveProducts
+            )
+          );
+          const isClosingOrThanksMessage =
+            /^(thanks?|thank\s*you|thx|ty|ok|okay|hari|හරි|ස්තූතියි|බොහොම\s*ස්තූතියි|istuti|stuti|nandri|நன்றி|noted|got\s*it|alright|sure)[\s!.,🙏✨]*$/i.test(
+              (strippedMessageText || effectiveIncomingMessage || "").trim()
+            );
+          const customerRequestedRealMedia =
+            /\b(real\s*photo|real\s*pic|actual\s*photo|live\s*photo|real\s*video|actual\s*video|රියල්\s*ෆොටෝ|ඇත්ත\s*ෆොටෝ|වීඩියෝ)\b/i.test(
+              strippedMessageText || effectiveIncomingMessage || ""
+            );
+          const shouldProactivelyEncourageOrder =
+            !customerRequestedRealMedia &&
+            (customerExplicitlyAsksToOrder ||
+              customerAskedAboutProduct ||
+              outboundSinceLastOrderNudge >= 2 ||
+              (inboundHistory.length >= 2 && !askedForOrderJustNow));
 
           const ongoingConversationGuardrail = isOngoingConversation
-            ? `\n💬 ONGOING CONVERSATION & ANTI-NAGGING POLICY (HIGHEST PRIORITY FOR THIS TURN):
+            ? `\n💬 ONGOING CONVERSATION & BALANCED BUYING-MOMENTUM POLICY (HIGHEST PRIORITY FOR THIS TURN):
 - This is a CONTINUING conversation (${rawHistory.length} prior messages already exchanged).
 - **DO NOT greet the customer again!** NEVER start with "Hello [Name]!", "Welcome to...", or "ආයුබෝවන් [Name]!" — jump straight into answering their exact question warmly and naturally.
-- **DO NOT nag, pressure, or repeatedly ask for Name / Delivery Address / Phone Number or repeat the Islandwide Delivery / COD sales pitch!**${
-                alreadyAskedForOrderDetails && !customerExplicitlyAsksToOrder
-                  ? " You ALREADY mentioned ordering / delivery / COD earlier in this chat — DO NOT repeat the order form or ask them to send their name, address, or phone number in this reply! Just focus 100% on answering their exact question helpfully and conversationally."
-                  : " Only ask for Name/Address/Phone when the customer explicitly indicates they are ready to place an order."
+- **PROACTIVE YET NATURAL ORDER ENCOURAGEMENT (KEEP BUYING MOMENTUM ALIVE!):**${
+                isClosingOrThanksMessage
+                  ? ` The customer replied "${strippedMessageText || effectiveIncomingMessage}" after exploring our products. Reply warmly, and DO NOT just say a flat goodbye! Gently keep their buying interest alive by reminding them that the product(s) they viewed are currently *In Stock* with *Islandwide Cash on Delivery (COD)*, and whenever they'd like to reserve/order one, they can simply share their *Name, Delivery Address & Phone Number* right here in this chat!`
+                  : shouldProactivelyEncourageOrder
+                  ? " The customer is actively engaged in this chat (browsing/asking follow-ups). First answer their exact question thoroughly and helpfully. Then, at the end of your reply, **warmly encourage them to place an order** in 1–2 natural lines — remind them it is *In Stock* with *Islandwide Cash on Delivery (COD)*, and politely ask if they would like to reserve/order one by sharing their *Name, Delivery Address & Contact Number* right here! NEVER end an engaged multi-turn product chat with a passive dead-end like 'තවත් මොනවා හෝ දැනගැනීමට අවශ්‍යද?' or 'Have a wonderful day!' without gently inviting them to order."
+                  : " You JUST asked for order details in your immediately preceding reply — do NOT repeat the full Name/Address/Phone form back-to-back on this turn! Focus on answering their exact question warmly and clearly, and keep the buying energy positive with a light, relaxed conversational touch."
               }
 - **IF THIS IS A VOICE MESSAGE:** Answer the EXACT specific question spoken in the customer's voice message transcript directly — never give a generic "we received your voice note" reply!
-- **IF CUSTOMER ASKS FOR REAL / LIVE PHOTOS OR ACTUAL VIDEOS** (e.g. "real photos", "රියල් ෆොටෝස්", "actual video"): Do NOT ignore their request and do NOT ask for order details! Call \`get_product_knowledge\` to attach the official product photo if helpful, and honestly, politely let them know that our team will share real/live photos or a short video of the actual unit right here in this chat shortly!\n`
+- **IF CUSTOMER ASKS FOR REAL / LIVE PHOTOS OR ACTUAL VIDEOS** (e.g. "real photos", "රියල් ෆොටෝස්", "actual video"): Do NOT ignore their request and do NOT ask for order details on this turn! Call \`get_product_knowledge\` to attach the official product photo if helpful, and honestly, politely let them know that our team will share real/live photos or a short video of the actual unit right here in this chat shortly!\n`
             : "";
 
           const systemInstruction = `${storeBrandContext}
@@ -2759,9 +2921,9 @@ Act like a warm, genuinely helpful, non-pushy human sales specialist:
    - Directly confirm **Yes! Islandwide Doorstep Courier Delivery across Sri Lanka 🚚** (following store rules without inventing unverified fees).
    - Explain **Cash on Delivery (COD)** & **Bank Transfer** options clearly, and list the simple details needed (**Full Name, Delivery Address with Town, Contact Phone Number, Quantity & COD/Bank Transfer**).
 
-3. **NATURAL MULTI-TURN Q&A & RESPECTFUL ORDER CLOSING:**
-   - When the customer asks follow-up questions (authenticity/original vs copy, warranty, specs, real photos, how it works, delivery time, etc.): answer THAT EXACT QUESTION directly, clearly, and honestly in **1 or 2 crisp bubbles** — NEVER pester them with "send your Name, Address, Phone Number" on every turn!
-   - Only ask for order details (**Full Name, Complete Delivery Address with Town, Contact Phone Number**) when the customer explicitly signals they want to order (*"Yes"*, *"Order"*, *"COD"*, *"I want one"*, *"Mata ekak ganna one"*).
+3. **NATURAL MULTI-TURN Q&A & PROACTIVE SALES CLOSING:**
+   - When the customer asks follow-up questions (authenticity/original vs copy, warranty, specs, another product, how it works, delivery time, etc.): answer THAT EXACT QUESTION directly, clearly, and honestly in **1 or 2 crisp bubbles**.
+   - Do NOT spam the full order form on every single back-to-back message, **BUT** when a customer continues chatting across multiple turns or shows interest in a product, **proactively encourage them to buy** with a warm 1–2 line nudge (e.g., reminding them it is *In Stock* with *Islandwide Cash on Delivery (COD)* and gently asking if they'd like to reserve/order one by sharing their *Full Name, Delivery Address with Town & Contact Phone Number*). Keeping buying momentum warm prevents engaged customers from drifting away!
    - Combine details across recent chat turns! Once you have the **Product** (from current message or chat history), **Customer Name**, and **Complete Delivery Address**, immediately call \`create_whatsapp_order\` (default quantity = 1, default paymentMethod = "COD" unless Bank Transfer was requested).
 
 4. **CATEGORY OR BROWSING QUESTIONS (e.g. "TOYS", "Other gadgets", "What else do you have?", "Monada thiyenne?"):**
