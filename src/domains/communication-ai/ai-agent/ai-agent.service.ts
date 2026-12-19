@@ -2320,8 +2320,9 @@ ${bubbleBlueprint}
 
 STRICT GUARDRAILS:
 1. Answer ONLY about *${preMatchedReferralProduct.name}* using verified facts from the Dossier, Post Caption, and Store Instructions. NEVER invent fake specs or unverified discounts, NEVER say "I'm not sure which product you mean", and NEVER list unrelated products.
-2. Do not link to service booking (/help-center) pages for physical gadgets.
-3. STRICTLY FORBIDDEN EMOJIS: NEVER use laughing, grinning, winking, sweating, or smiley face emojis (😅, 😂, 🤣, 😆, 😄, 😀, 😊, 😉, etc.). Use clean, professional WhatsApp icons (✨, 💰, 📦, 🛡️, 🚚, 💵, 🏦, 🌐, 🙏) and WhatsApp \`*bold*\` formatting (single asterisks, never double \`**\`).`;
+2. If the customer also asked for extra/real photos, a demo/talking/working video (වීඩියෝ / කතා කරන වීඩියෝ), or usage guidelines/manuals (මාර්ගෝපදේශ), explicitly reassure them that one of our staff members will send the requested video / extra photos / guidelines right here in this chat shortly!
+3. Do not link to service booking (/help-center) pages for physical gadgets.
+4. STRICTLY FORBIDDEN EMOJIS: NEVER use laughing, grinning, winking, sweating, or smiley face emojis (😅, 😂, 🤣, 😆, 😄, 😀, 😊, 😉, etc.). Use clean, professional WhatsApp icons (✨, 💰, 📦, 🛡️, 🚚, 💵, 🏦, 🌐, 🙏) and WhatsApp \`*bold*\` formatting (single asterisks, never double \`**\`).`;
 
           try {
             const { primaryModel, fallbackModels } = this.getSalesGenerationModels();
@@ -2879,8 +2880,8 @@ Answer ONLY using "${storeName}" products. NEVER mention any unrelated company.$
               (strippedMessageText || effectiveIncomingMessage || "").trim()
             );
           const customerRequestedRealMedia =
-            /\b(real\s*photo|real\s*pic|actual\s*photo|live\s*photo|real\s*video|actual\s*video|රියල්\s*ෆොටෝ|ඇත්ත\s*ෆොටෝ|වීඩියෝ)\b/i.test(
-              strippedMessageText || effectiveIncomingMessage || ""
+            /\b(real\s*photo|real\s*pic|extra\s*photo|more\s*photo|actual\s*photo|live\s*photo|video|videos|demo\s*video|working\s*video|talking\s*video|guideline|guidelines|user\s*guide|manual|instruction\s*video|how\s*to\s*use\s*video|රියල්\s*ෆොටෝ|ඇත්ත\s*ෆොටෝ|අමතර\s*ෆොටෝ|තව\s*ෆොටෝ|වීඩියෝ|වීඩියෝව|වීඩියෝවක්|කතා\s*කරන\s*වීඩියෝ|මාර්ගෝපදේශ|උපදෙස්\s*වීඩියෝ|පාවිච්චි\s*කරන\s*හැටි\s*වීඩියෝ)\b/i.test(
+              `${strippedMessageText || ""} ${effectiveIncomingMessage || ""} ${voiceTranscript || ""}`
             );
           const shouldProactivelyEncourageOrder =
             !customerRequestedRealMedia &&
@@ -2888,6 +2889,16 @@ Answer ONLY using "${storeName}" products. NEVER mention any unrelated company.$
               customerAskedAboutProduct ||
               outboundSinceLastOrderNudge >= 2 ||
               (inboundHistory.length >= 2 && !askedForOrderJustNow));
+
+          const extraMediaAndGuidelineRule = `\n📹 EXTRA VIDEOS, REAL PHOTOS & GUIDELINES REQUEST RULE (HIGHEST PRIORITY):
+- Whenever a customer asks for **extra/real/live photos** (අමතර ඡායාරූප / රියල් ෆොටෝ / ඇත්ත ෆොටෝ), **videos** (e.g., demo video, talking/working video, කතා කරන වීඩියෝ, වීඩියෝ එකක්), or **detailed usage guidelines / manuals / setup instructions** (මාර්ගෝපදේශ / guidelines):
+  1. First, still answer any product, price, or feature questions they asked in the same message (calling \`get_product_knowledge\` if needed).
+  2. **Explicitly, warmly, and clearly reassure them that a member of our staff team will send the requested video / extra photos / guidelines right here in this chat shortly** (e.g., Sinhala: *"ඒ වගේම ඔබ ඉල්ලා සිටි වීඩියෝව / අමතර ඡායාරූප / මාර්ගෝපදේශ විස්තර අපගේ කාර්ය මණ්ඩලයේ නියෝජිතයෙකු විසින් ඉක්මනින්ම මෙම චැට් එක හරහාම ඔබට ලබා දෙනු ඇත. 🙏"* | English: *"Our staff team will also send the requested video / extra photos / guidelines right here in this chat shortly! 🙏"* | Tamil: *"நீங்கள் கேட்ட வீடியோ / கூடுதல் புகைப்படங்கள் / வழிகாட்டி விவரங்களை எங்கள் ஊழியர் ஒருவர் விரைவில் இந்த chat இல் உங்களுக்கு அனுப்புவார். 🙏"*).
+  3. NEVER ignore their video/photo/guideline request and NEVER pretend you attached a video when you didn't!${
+    customerRequestedRealMedia
+      ? "\n- ⚡ **ALERT FOR THIS TURN:** The customer JUST requested a video, extra/real photos, or guidelines! You MUST include the warm staff follow-up assurance above in your reply!"
+      : ""
+  }\n`;
 
           const ongoingConversationGuardrail = isOngoingConversation
             ? `\n💬 ONGOING CONVERSATION & BALANCED BUYING-MOMENTUM POLICY (HIGHEST PRIORITY FOR THIS TURN):
@@ -2900,13 +2911,12 @@ Answer ONLY using "${storeName}" products. NEVER mention any unrelated company.$
                   ? " The customer is actively engaged in this chat (browsing/asking follow-ups). First answer their exact question thoroughly and helpfully. Then, at the end of your reply, **warmly encourage them to place an order** in 1–2 natural lines — remind them it is *In Stock* with *Islandwide Cash on Delivery (COD)*, and politely ask if they would like to reserve/order one by sharing their *Name, Delivery Address & Contact Number* right here! NEVER end an engaged multi-turn product chat with a passive dead-end like 'තවත් මොනවා හෝ දැනගැනීමට අවශ්‍යද?' or 'Have a wonderful day!' without gently inviting them to order."
                   : " You JUST asked for order details in your immediately preceding reply — do NOT repeat the full Name/Address/Phone form back-to-back on this turn! Focus on answering their exact question warmly and clearly, and keep the buying energy positive with a light, relaxed conversational touch."
               }
-- **IF THIS IS A VOICE MESSAGE:** Answer the EXACT specific question spoken in the customer's voice message transcript directly — never give a generic "we received your voice note" reply!
-- **IF CUSTOMER ASKS FOR REAL / LIVE PHOTOS OR ACTUAL VIDEOS** (e.g. "real photos", "රියල් ෆොටෝස්", "actual video"): Do NOT ignore their request and do NOT ask for order details on this turn! Call \`get_product_knowledge\` to attach the official product photo if helpful, and honestly, politely let them know that our team will share real/live photos or a short video of the actual unit right here in this chat shortly!\n`
+- **IF THIS IS A VOICE MESSAGE:** Answer the EXACT specific question spoken in the customer's voice message transcript directly — never give a generic "we received your voice note" reply!\n`
             : "";
 
           const systemInstruction = `${storeBrandContext}
 ${catalogOverview}
-${customInstructions ? `STORE OWNER CUSTOM INSTRUCTIONS:\n${customInstructions}\n` : ""}${referralSystemBlock}${ongoingConversationGuardrail}
+${customInstructions ? `STORE OWNER CUSTOM INSTRUCTIONS:\n${customInstructions}\n` : ""}${referralSystemBlock}${extraMediaAndGuidelineRule}${ongoingConversationGuardrail}
 🎯 CONSULTATIVE WHATSAPP SALES & CONVERSATION-BUILDING PLAYBOOK:
 Act like a warm, genuinely helpful, non-pushy human sales specialist:
 

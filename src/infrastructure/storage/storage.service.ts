@@ -108,9 +108,8 @@ export class StorageService {
   }
 
   /**
-   * Upload WhatsApp voice note (OGG/Opus/M4A/MP3) to Cloudinary as universal MP3
-   * so all browsers (Chrome, Safari, iOS, Edge) can play it cleanly in the Admin Chat Panel
-   * without bloating PostgreSQL with base64 blobs.
+   * Upload WhatsApp voice note (OGG/Opus/WebM/M4A/MP3) to Cloudinary as universal MP3
+   * so both Meta WhatsApp Cloud API and all browsers (Chrome, Safari, iOS, Edge) can play it cleanly.
    */
   async uploadAudio(
     base64OrDataUrl: string,
@@ -139,6 +138,42 @@ export class StorageService {
     } catch (err: any) {
       this.logger.warn(`Cloudinary audio upload failed (will fallback to inline): ${err.message}`);
       return null;
+    }
+  }
+
+  /**
+   * Upload WhatsApp outbound video (MP4/MOV/WebM/3GP) to Cloudinary as WhatsApp-safe MP4 (H.264 + AAC)
+   * Note: Meta WhatsApp Cloud API requires MP4 (H.264 video codec + AAC audio codec, max 16 MB).
+   */
+  async uploadVideo(
+    base64OrDataUrl: string,
+    mimeType = "video/mp4",
+    folder = "whatsapp-outbound"
+  ): Promise<{ url: string; publicId: string; format?: string; bytes?: number }> {
+    try {
+      const cleanMime = (mimeType || "video/mp4").split(";")[0].trim();
+      const payload = base64OrDataUrl.startsWith("data:")
+        ? base64OrDataUrl
+        : `data:${cleanMime};base64,${base64OrDataUrl}`;
+
+      const result = await cloudinary.uploader.upload(payload, {
+        folder: `truehive-crm/${folder}`,
+        resource_type: "video",
+        format: "mp4",
+        transformation: [
+          { video_codec: "h264", audio_codec: "aac", quality: "auto:good" },
+        ],
+      });
+
+      return {
+        url: result.secure_url || result.url,
+        publicId: result.public_id,
+        format: result.format || "mp4",
+        bytes: result.bytes,
+      };
+    } catch (err: any) {
+      this.logger.error(`WhatsApp video upload failed: ${err.message}`, err.stack);
+      throw err;
     }
   }
 }

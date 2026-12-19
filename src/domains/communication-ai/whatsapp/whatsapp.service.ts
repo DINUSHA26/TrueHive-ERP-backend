@@ -904,6 +904,134 @@ export class WhatsappService {
     }
   }
 
+  async sendVideoMessage(
+    toPhone: string,
+    videoUrl: string,
+    caption?: string,
+    explicitTenantId?: string | null,
+    overrideGraphBaseUrl?: string
+  ): Promise<{ success: boolean; waMessageId: string }> {
+    const creds = await this.resolveTenantCredentials(
+      explicitTenantId,
+      overrideGraphBaseUrl
+    );
+    if (!creds.isConfigured) {
+      return {
+        success: false,
+        waMessageId: `sim-vid-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      };
+    }
+
+    const cleanPhone = this.normalizePhone(toPhone);
+    const url = `${creds.graphBaseUrl}/${this.defaultApiVersion}/${creds.phoneNumberId}/messages`;
+
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${creds.accessToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          messaging_product: "whatsapp",
+          recipient_type: "individual",
+          to: cleanPhone,
+          type: "video",
+          video: {
+            link: videoUrl,
+            ...(caption ? { caption: caption.slice(0, 1000) } : {}),
+          },
+        }),
+        signal: AbortSignal.timeout(20000),
+      });
+
+      const data: any = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        this.logger.error(
+          `Meta Video Send Error (${res.status}) [Tenant ${creds.tenantId}]: ${JSON.stringify(data)}`
+        );
+        return {
+          success: false,
+          waMessageId: `mock-vid-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        };
+      }
+
+      const waMessageId =
+        data.messages?.[0]?.id ||
+        `wamid.vid.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`;
+      return { success: true, waMessageId };
+    } catch (err: any) {
+      this.logger.error(`Failed to send WhatsApp video message: ${err.message}`);
+      return {
+        success: false,
+        waMessageId: `mock-vid-err-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      };
+    }
+  }
+
+  async sendAudioMessage(
+    toPhone: string,
+    audioUrl: string,
+    explicitTenantId?: string | null,
+    overrideGraphBaseUrl?: string
+  ): Promise<{ success: boolean; waMessageId: string }> {
+    const creds = await this.resolveTenantCredentials(
+      explicitTenantId,
+      overrideGraphBaseUrl
+    );
+    if (!creds.isConfigured) {
+      return {
+        success: false,
+        waMessageId: `sim-aud-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      };
+    }
+
+    const cleanPhone = this.normalizePhone(toPhone);
+    const url = `${creds.graphBaseUrl}/${this.defaultApiVersion}/${creds.phoneNumberId}/messages`;
+
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${creds.accessToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          messaging_product: "whatsapp",
+          recipient_type: "individual",
+          to: cleanPhone,
+          type: "audio",
+          audio: {
+            link: audioUrl,
+          },
+        }),
+        signal: AbortSignal.timeout(15000),
+      });
+
+      const data: any = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        this.logger.error(
+          `Meta Audio Send Error (${res.status}) [Tenant ${creds.tenantId}]: ${JSON.stringify(data)}`
+        );
+        return {
+          success: false,
+          waMessageId: `mock-aud-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        };
+      }
+
+      const waMessageId =
+        data.messages?.[0]?.id ||
+        `wamid.aud.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`;
+      return { success: true, waMessageId };
+    } catch (err: any) {
+      this.logger.error(`Failed to send WhatsApp audio message: ${err.message}`);
+      return {
+        success: false,
+        waMessageId: `mock-aud-err-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      };
+    }
+  }
+
   /**
    * Process real-time Meta WhatsApp Cloud API delivery & read (seen / blue tick) status webhooks.
    * Monotonically progresses: FAILED < SENT < DELIVERED < READ and broadcasts live updates via Socket.IO.

@@ -348,7 +348,7 @@ export class CrmService {
   }
 
   /**
-   * Send Manual Reply (Text, Image, or Document) from CRM Staff Agent
+   * Send Manual Reply (Text, Image, Video, Voice/Audio, or Document) from CRM Staff Agent
    */
   async sendReply(
     chatId: string,
@@ -356,7 +356,7 @@ export class CrmService {
     attachment?: {
       dataUrl: string;
       name: string;
-      type?: "image" | "pdf" | "word" | "excel" | "other";
+      type?: "image" | "video" | "audio" | "pdf" | "word" | "excel" | "other";
       size?: string;
     }
   ) {
@@ -370,49 +370,99 @@ export class CrmService {
 
     const cleanCaption = (text || "").trim();
     let sendRes: { success: boolean; waMessageId: string };
-    let messageType: "TEXT" | "IMAGE" | "DOCUMENT" = "TEXT";
+    let messageType: "TEXT" | "IMAGE" | "VIDEO" | "AUDIO" | "DOCUMENT" = "TEXT";
     let savedContent = cleanCaption;
     let savedMediaUrl: string | undefined;
     let previewText = cleanCaption;
 
     if (attachment?.dataUrl) {
+      const mimeMatch = attachment.dataUrl.match(/^data:([^;]+);base64,/i);
+      const detectedMime = (mimeMatch?.[1] || "").toLowerCase();
       const isImage =
-        attachment.type === "image" ||
-        attachment.dataUrl.startsWith("data:image/");
-      const fileName = attachment.name || (isImage ? "image.jpg" : "document");
+        attachment.type === "image" || detectedMime.startsWith("image/");
+      const isVideo =
+        attachment.type === "video" || detectedMime.startsWith("video/");
+      const isAudio =
+        attachment.type === "audio" || detectedMime.startsWith("audio/");
 
-      const uploaded = await this.storage.uploadWhatsAppMedia(
-        attachment.dataUrl,
-        "whatsapp-outbound",
-        isImage,
-        fileName
-      );
-      savedMediaUrl = uploaded.url;
-
-      if (isImage) {
-        messageType = "IMAGE";
-        sendRes = await this.whatsapp.sendImageMessage(
+      if (isVideo) {
+        const fileName = attachment.name || `video-${Date.now()}.mp4`;
+        const uploaded = await this.storage.uploadVideo(
+          attachment.dataUrl,
+          detectedMime || "video/mp4",
+          "whatsapp-outbound"
+        );
+        savedMediaUrl = uploaded.url;
+        messageType = "VIDEO";
+        sendRes = await this.whatsapp.sendVideoMessage(
           chatRoom.whatsappPhone,
           uploaded.url,
           cleanCaption || undefined
         );
-        savedContent = `📎 [IMAGE: ${fileName}]\n${uploaded.url}${
+        savedContent = `📎 [VIDEO: ${fileName}]\n${uploaded.url}${
           cleanCaption ? `\n${cleanCaption}` : ""
         }`;
-        previewText = cleanCaption ? `📷 ${cleanCaption}` : `📷 ${fileName}`;
+        previewText = cleanCaption ? `🎥 ${cleanCaption}` : `🎥 ${fileName}`;
+      } else if (isAudio) {
+        const fileName = attachment.name || `voice-note-${Date.now()}.mp3`;
+        const uploaded = await this.storage.uploadAudio(
+          attachment.dataUrl,
+          detectedMime || "audio/webm",
+          "whatsapp-outbound"
+        );
+        if (!uploaded?.url) {
+          throw new BadRequestException("Failed to upload voice/audio message");
+        }
+        savedMediaUrl = uploaded.url;
+        messageType = "AUDIO";
+        sendRes = await this.whatsapp.sendAudioMessage(
+          chatRoom.whatsappPhone,
+          uploaded.url
+        );
+        if (cleanCaption) {
+          await this.whatsapp
+            .sendMessage(chatRoom.whatsappPhone, cleanCaption)
+            .catch(() => {});
+        }
+        savedContent = `📎 [AUDIO: ${fileName}]\n${uploaded.url}${
+          cleanCaption ? `\n${cleanCaption}` : ""
+        }`;
+        previewText = cleanCaption ? `🎤 ${cleanCaption}` : `🎤 Voice Message`;
       } else {
-        messageType = "DOCUMENT";
-        const typeTag = (attachment.type || "FILE").toUpperCase();
-        sendRes = await this.whatsapp.sendDocumentMessage(
-          chatRoom.whatsappPhone,
-          uploaded.url,
-          fileName,
-          cleanCaption || undefined
+        const fileName = attachment.name || (isImage ? "image.jpg" : "document");
+        const uploaded = await this.storage.uploadWhatsAppMedia(
+          attachment.dataUrl,
+          "whatsapp-outbound",
+          isImage,
+          fileName
         );
-        savedContent = `📎 [${typeTag}: ${fileName}]\n${uploaded.url}${
-          cleanCaption ? `\n${cleanCaption}` : ""
-        }`;
-        previewText = cleanCaption ? `📎 ${cleanCaption}` : `📎 ${fileName}`;
+        savedMediaUrl = uploaded.url;
+
+        if (isImage) {
+          messageType = "IMAGE";
+          sendRes = await this.whatsapp.sendImageMessage(
+            chatRoom.whatsappPhone,
+            uploaded.url,
+            cleanCaption || undefined
+          );
+          savedContent = `📎 [IMAGE: ${fileName}]\n${uploaded.url}${
+            cleanCaption ? `\n${cleanCaption}` : ""
+          }`;
+          previewText = cleanCaption ? `📷 ${cleanCaption}` : `📷 ${fileName}`;
+        } else {
+          messageType = "DOCUMENT";
+          const typeTag = (attachment.type || "FILE").toUpperCase();
+          sendRes = await this.whatsapp.sendDocumentMessage(
+            chatRoom.whatsappPhone,
+            uploaded.url,
+            fileName,
+            cleanCaption || undefined
+          );
+          savedContent = `📎 [${typeTag}: ${fileName}]\n${uploaded.url}${
+            cleanCaption ? `\n${cleanCaption}` : ""
+          }`;
+          previewText = cleanCaption ? `📎 ${cleanCaption}` : `📎 ${fileName}`;
+        }
       }
     } else {
       sendRes = await this.whatsapp.sendMessage(chatRoom.whatsappPhone, cleanCaption);
