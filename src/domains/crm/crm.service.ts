@@ -354,10 +354,12 @@ export class CrmService {
     chatId: string,
     text: string,
     attachment?: {
-      dataUrl: string;
+      dataUrl?: string;
+      url?: string;
       name: string;
       type?: "image" | "video" | "audio" | "pdf" | "word" | "excel" | "other";
       size?: string;
+      bytes?: number;
     }
   ) {
     const chatRoom = await this.prisma.chatRoom.findUnique({
@@ -375,8 +377,8 @@ export class CrmService {
     let savedMediaUrl: string | undefined;
     let previewText = cleanCaption;
 
-    if (attachment?.dataUrl) {
-      const mimeMatch = attachment.dataUrl.match(/^data:([^;]+);base64,/i);
+    if (attachment?.url || attachment?.dataUrl) {
+      const mimeMatch = (attachment.dataUrl || "").match(/^data:([^;]+);base64,/i);
       const detectedMime = (mimeMatch?.[1] || "").toLowerCase();
       const isImage =
         attachment.type === "image" || detectedMime.startsWith("image/");
@@ -387,65 +389,93 @@ export class CrmService {
 
       if (isVideo) {
         const fileName = attachment.name || `video-${Date.now()}.mp4`;
-        const uploaded = await this.storage.uploadVideo(
-          attachment.dataUrl,
-          detectedMime || "video/mp4",
-          "whatsapp-outbound"
-        );
-        savedMediaUrl = uploaded.url;
+        let videoUrl = attachment.url || "";
+        if (videoUrl) {
+          videoUrl = this.storage.buildWhatsAppSafeVideoUrl(videoUrl, attachment.bytes);
+        } else if (attachment.dataUrl) {
+          const uploaded = await this.storage.uploadVideo(
+            attachment.dataUrl,
+            detectedMime || "video/mp4",
+            "whatsapp-outbound"
+          );
+          videoUrl = this.storage.buildWhatsAppSafeVideoUrl(uploaded.url, uploaded.bytes);
+        }
+        savedMediaUrl = videoUrl;
         messageType = "VIDEO";
         sendRes = await this.whatsapp.sendVideoMessage(
           chatRoom.whatsappPhone,
-          uploaded.url,
+          videoUrl,
           cleanCaption || undefined
         );
-        savedContent = `📎 [VIDEO: ${fileName}]\n${uploaded.url}${
+        // Automatic fallback to WhatsApp Document (supports up to 100 MB) if compressed video still exceeds 16 MB
+        if (!sendRes.success && videoUrl) {
+          const docFallback = await this.whatsapp.sendDocumentMessage(
+            chatRoom.whatsappPhone,
+            videoUrl,
+            fileName.endsWith(".mp4") ? fileName : `${fileName}.mp4`,
+            cleanCaption || undefined
+          );
+          if (docFallback.success) {
+            sendRes = docFallback;
+          }
+        }
+        savedContent = `📎 [VIDEO: ${fileName}]\n${videoUrl}${
           cleanCaption ? `\n${cleanCaption}` : ""
         }`;
         previewText = cleanCaption ? `🎥 ${cleanCaption}` : `🎥 ${fileName}`;
       } else if (isAudio) {
         const fileName = attachment.name || `voice-note-${Date.now()}.mp3`;
-        const uploaded = await this.storage.uploadAudio(
-          attachment.dataUrl,
-          detectedMime || "audio/webm",
-          "whatsapp-outbound"
-        );
-        if (!uploaded?.url) {
-          throw new BadRequestException("Failed to upload voice/audio message");
+        let audioUrl = attachment.url || "";
+        if (audioUrl) {
+          audioUrl = this.storage.buildWhatsAppSafeAudioUrl(audioUrl);
+        } else if (attachment.dataUrl) {
+          const uploaded = await this.storage.uploadAudio(
+            attachment.dataUrl,
+            detectedMime || "audio/webm",
+            "whatsapp-outbound"
+          );
+          if (!uploaded?.url) {
+            throw new BadRequestException("Failed to upload voice/audio message");
+          }
+          audioUrl = uploaded.url;
         }
-        savedMediaUrl = uploaded.url;
+        savedMediaUrl = audioUrl;
         messageType = "AUDIO";
         sendRes = await this.whatsapp.sendAudioMessage(
           chatRoom.whatsappPhone,
-          uploaded.url
+          audioUrl
         );
         if (cleanCaption) {
           await this.whatsapp
             .sendMessage(chatRoom.whatsappPhone, cleanCaption)
             .catch(() => {});
         }
-        savedContent = `📎 [AUDIO: ${fileName}]\n${uploaded.url}${
+        savedContent = `📎 [AUDIO: ${fileName}]\n${audioUrl}${
           cleanCaption ? `\n${cleanCaption}` : ""
         }`;
         previewText = cleanCaption ? `🎤 ${cleanCaption}` : `🎤 Voice Message`;
       } else {
         const fileName = attachment.name || (isImage ? "image.jpg" : "document");
-        const uploaded = await this.storage.uploadWhatsAppMedia(
-          attachment.dataUrl,
-          "whatsapp-outbound",
-          isImage,
-          fileName
-        );
-        savedMediaUrl = uploaded.url;
+        const uploadedUrl = attachment.url
+          ? attachment.url
+          : (
+              await this.storage.uploadWhatsAppMedia(
+                attachment.dataUrl!,
+                "whatsapp-outbound",
+                isImage,
+                fileName
+              )
+            ).url;
+        savedMediaUrl = uploadedUrl;
 
         if (isImage) {
           messageType = "IMAGE";
           sendRes = await this.whatsapp.sendImageMessage(
             chatRoom.whatsappPhone,
-            uploaded.url,
+            uploadedUrl,
             cleanCaption || undefined
           );
-          savedContent = `📎 [IMAGE: ${fileName}]\n${uploaded.url}${
+          savedContent = `📎 [IMAGE: ${fileName}]\n${uploadedUrl}${
             cleanCaption ? `\n${cleanCaption}` : ""
           }`;
           previewText = cleanCaption ? `📷 ${cleanCaption}` : `📷 ${fileName}`;
@@ -454,11 +484,11 @@ export class CrmService {
           const typeTag = (attachment.type || "FILE").toUpperCase();
           sendRes = await this.whatsapp.sendDocumentMessage(
             chatRoom.whatsappPhone,
-            uploaded.url,
+            uploadedUrl,
             fileName,
             cleanCaption || undefined
           );
-          savedContent = `📎 [${typeTag}: ${fileName}]\n${uploaded.url}${
+          savedContent = `📎 [${typeTag}: ${fileName}]\n${uploadedUrl}${
             cleanCaption ? `\n${cleanCaption}` : ""
           }`;
           previewText = cleanCaption ? `📎 ${cleanCaption}` : `📎 ${fileName}`;

@@ -142,6 +142,76 @@ export class StorageService {
   }
 
   /**
+   * Generate a short-lived Cloudinary signed upload payload for direct browser-to-Cloudinary uploads
+   * (bypasses proxy/serverless body limits for large videos up to 100 MB).
+   */
+  generateSignedUploadParams(folder = "whatsapp-outbound"): {
+    cloudName: string;
+    apiKey: string;
+    timestamp: number;
+    folder: string;
+    signature: string;
+  } {
+    const cloudName = process.env.CLOUDINARY_CLOUD_NAME || "dylen3nql";
+    const apiKey = process.env.CLOUDINARY_API_KEY || "995685688433653";
+    const apiSecret =
+      process.env.CLOUDINARY_API_SECRET || "nCczfh0HZPrS93k4kzJFJ7ATe8U";
+    const timestamp = Math.round(Date.now() / 1000);
+    const fullFolder = `truehive-crm/${folder}`;
+
+    const signature = cloudinary.utils.api_sign_request(
+      { folder: fullFolder, timestamp },
+      apiSecret
+    );
+
+    return {
+      cloudName,
+      apiKey,
+      timestamp,
+      folder: fullFolder,
+      signature,
+    };
+  }
+
+  /**
+   * Build a Meta WhatsApp Cloud API compatible compressed MP4 URL (< 16 MB target)
+   * from an existing Cloudinary video URL using H.264 + AAC transcoding & adaptive bitrate.
+   */
+  buildWhatsAppSafeVideoUrl(rawUrl: string, originalBytes?: number): string {
+    if (!rawUrl || !rawUrl.includes("res.cloudinary.com") || !rawUrl.includes("/upload/")) {
+      return rawUrl;
+    }
+    const clean = rawUrl.trim().replace(/\.(mov|webm|mkv|3gp|avi|m4v)(\?.*)?$/i, ".mp4$2");
+    if (/\/upload\/[^/]*vc_h264/i.test(clean)) {
+      return clean;
+    }
+    const bytes = Number(originalBytes) || 0;
+    // Adaptive compression so large 20–100 MB videos compress cleanly under WhatsApp's 16 MB video limit
+    const transform =
+      bytes > 45 * 1024 * 1024
+        ? "f_mp4,vc_h264,ac_aac,w_640,c_limit,br_750k,q_auto:eco"
+        : bytes > 15 * 1024 * 1024
+        ? "f_mp4,vc_h264,ac_aac,w_720,c_limit,br_1100k,q_auto:eco"
+        : "f_mp4,vc_h264,ac_aac,w_1280,c_limit,q_auto:good";
+
+    return clean.replace("/upload/", `/upload/${transform}/`);
+  }
+
+  /**
+   * Build a Meta WhatsApp Cloud API compatible MP3 URL from an existing Cloudinary audio/video URL.
+   */
+  buildWhatsAppSafeAudioUrl(rawUrl: string): string {
+    if (!rawUrl || !rawUrl.includes("res.cloudinary.com") || !rawUrl.includes("/upload/")) {
+      return rawUrl;
+    }
+    const clean = rawUrl.trim().replace(/\.(webm|ogg|wav|m4a|aac|opus)(\?.*)?$/i, ".mp3$2");
+    if (/\/upload\/[^/]*f_mp3/i.test(clean)) {
+      return clean;
+    }
+    return clean.replace("/upload/", "/upload/f_mp3,br_96k/");
+  }
+
+  /**
    * Upload WhatsApp outbound video (MP4/MOV/WebM/3GP) to Cloudinary as WhatsApp-safe MP4 (H.264 + AAC)
    * Note: Meta WhatsApp Cloud API requires MP4 (H.264 video codec + AAC audio codec, max 16 MB).
    */
@@ -161,7 +231,7 @@ export class StorageService {
         resource_type: "video",
         format: "mp4",
         transformation: [
-          { video_codec: "h264", audio_codec: "aac", quality: "auto:good" },
+          { video_codec: "h264", audio_codec: "aac", width: 720, crop: "limit", quality: "auto:eco" },
         ],
       });
 

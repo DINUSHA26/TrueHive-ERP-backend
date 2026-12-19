@@ -16,6 +16,17 @@ import { StorageService } from "./storage.service";
 export class UploadController {
   constructor(private readonly storageService: StorageService) {}
 
+  @Post("signature")
+  @ApiOperation({ summary: "Generate signed Cloudinary upload params for direct large media upload" })
+  async getUploadSignature(@Body() body?: { folder?: string }) {
+    const folder = body?.folder || "whatsapp-outbound";
+    const params = this.storageService.generateSignedUploadParams(folder);
+    return {
+      success: true,
+      ...params,
+    };
+  }
+
   @Post()
   @UseInterceptors(FileInterceptor("file"))
   @ApiConsumes("multipart/form-data")
